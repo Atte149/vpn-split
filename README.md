@@ -92,8 +92,8 @@ vpnctl status
 **Flatpak (recommended):**
 
 ```bash
-# download the latest .flatpak from GitHub Releases
-flatpak install --user vpn-split-ui.flatpak
+# download the latest vpn-split-ui-<version>.flatpak from GitHub Releases
+flatpak install --user vpn-split-ui-<version>.flatpak
 flatpak run io.github.vpnsplit.UiPrototype
 ```
 

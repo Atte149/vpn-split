@@ -90,8 +90,8 @@ vpnctl status
 **Flatpak (рекомендуется):**
 
 ```bash
-# скачайте свежий .flatpak из GitHub Releases
-flatpak install --user vpn-split-ui.flatpak
+# скачайте свежий vpn-split-ui-<version>.flatpak из GitHub Releases
+flatpak install --user vpn-split-ui-<version>.flatpak
 flatpak run io.github.vpnsplit.UiPrototype
 ```
 
