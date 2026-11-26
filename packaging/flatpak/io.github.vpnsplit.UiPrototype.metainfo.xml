@@ -1,0 +1,36 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<component type="desktop-application">
+  <id>io.github.vpnsplit.UiPrototype</id>
+  <name>VPN Split</name>
+  <summary>Split tunneling for mihomo</summary>
+  <metadata_license>MIT</metadata_license>
+  <project_license>MIT</project_license>
+  <description>
+    <p>
+      Route selected Linux applications and domains through a mihomo VPN tunnel while
+      everything else stays on the direct connection.
+    </p>
+    <p>
+      The GTK4 client talks to the local vpnsplitd daemon over its control socket. It shows
+      the tunnel state, subscription quota, servers, selected applications, learned domains,
+      routes, logs and settings.
+    </p>
+    <p>
+      The daemon must be installed on the host separately; this Flatpak contains only the
+      desktop client.
+    </p>
+  </description>
+  <launchable type="desktop-id">io.github.vpnsplit.UiPrototype.desktop</launchable>
+  <url type="homepage">https://github.com/Atte149/vpn-split</url>
+  <provides>
+    <binary>vpn-split-ui</binary>
+  </provides>
+  <categories>
+    <category>Network</category>
+    <category>Settings</category>
+  </categories>
+  <content_rating type="oars-1.1"/>
+  <releases>
+    <release version="0.1.0" date="2026-11-27"/>
+  </releases>
+</component>

@@ -1,6 +1,6 @@
 //! Installed `.desktop` application catalog.
 //!
-//! Adapted from the numpad++ app chooser (same author, GPL-3.0-or-later):
+//! Adapted from the numpad++ app chooser (same author, MIT):
 //! localized names/comments, source badges, icons and deduplication across
 //! user, system and Flatpak application directories.
 

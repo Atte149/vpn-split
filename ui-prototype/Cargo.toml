@@ -3,7 +3,7 @@ name = "vpn-split-ui"
 version = "0.1.0"
 edition = "2021"
 description = "GTK4 / libadwaita prototype UI for vpn-split"
-license = "GPL-3.0-or-later"
+license = "MIT"
 publish = false
 
 # This directory lives inside the vpn-split cargo workspace, but is a
