@@ -37,7 +37,7 @@ jobs:
       - name: Verify bundle
         run: |
           flatpak install --user -y dist/vpn-split-ui.flatpak
-          flatpak info --user io.github.vpnsplit.UiPrototype | grep -E "Version|License"
+          flatpak info --user io.github.vpnsplit.UiPrototype
           ls -lh dist/vpn-split-ui.flatpak
 
       - name: Prepare release asset
