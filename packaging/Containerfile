@@ -1,0 +1,13 @@
+FROM fedora:44
+
+RUN dnf install -y \
+    cargo rust gcc gcc-c++ make pkgconf-pkg-config \
+    gtk4-devel libadwaita-devel \
+    openssl-devel sqlite-devel \
+    && dnf clean all
+
+WORKDIR /src
+COPY . .
+RUN cargo build --release
+
+CMD ["bash"]

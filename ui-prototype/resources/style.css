@@ -1,0 +1,61 @@
+/* Prototype styling.
+   Everything structural comes from libadwaita so the window follows the system
+   accent colour, dark mode and high-contrast setting. Only pills and numeric
+   labels are styled here. */
+
+.pill {
+  padding: 2px 9px;
+  border-radius: 999px;
+  font-size: 0.82em;
+  font-weight: 600;
+  font-feature-settings: "tnum";
+}
+
+.pill-neutral {
+  background: alpha(@window_fg_color, 0.08);
+  color: @window_fg_color;
+}
+
+.pill-good {
+  background: alpha(@success_color, 0.16);
+  color: @success_color;
+}
+
+.pill-warn {
+  background: alpha(@warning_color, 0.18);
+  color: @warning_color;
+}
+
+.pill-bad {
+  background: alpha(@error_color, 0.16);
+  color: @error_color;
+}
+
+.mono {
+  font-family: monospace;
+  font-size: 0.92em;
+}
+
+.numeric {
+  font-feature-settings: "tnum";
+}
+
+/* Confidence bar inside learned-rule expanders. */
+.confidence-bar {
+  min-width: 120px;
+}
+
+/* Live log lines: the timestamp stays aligned while scrolling. */
+.log-time {
+  font-feature-settings: "tnum";
+  opacity: 0.7;
+}
+
+.hero-title {
+  font-size: 1.55em;
+  font-weight: 700;
+}
+
+.hero-icon {
+  opacity: 0.9;
+}

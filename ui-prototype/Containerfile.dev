@@ -1,0 +1,11 @@
+FROM registry.fedoraproject.org/fedora-toolbox:44
+
+RUN dnf -y --disablerepo=fedora-cisco-openh264 --setopt=install_weak_deps=False install \
+    gcc \
+    gcc-c++ \
+    make \
+    pkgconf-pkg-config \
+    gtk4-devel \
+    libadwaita-devel \
+    gettext \
+    && dnf clean all

@@ -1,0 +1,14 @@
+#!/bin/sh
+# Restart vpn-split when the physical link or a VPN connection changes.
+# The service is fail-open; a restart re-creates TUN/routes cleanly.
+# Ignore the tunnel's own interface events; otherwise TUN up/down creates
+# a restart loop.
+case "$1" in
+  vpnsplit*|tun*|tap*|lo) exit 0 ;;
+esac
+
+case "$2" in
+  up|down|vpn-up|vpn-down)
+    /usr/bin/systemctl try-restart vpn-split.service >/dev/null 2>&1 || true
+    ;;
+esac

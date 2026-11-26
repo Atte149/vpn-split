@@ -1,0 +1,32 @@
+[Unit]
+Description=vpn-split daemon (mihomo TUN + split tunneling)
+After=network-online.target NetworkManager.service
+Wants=network-online.target
+StartLimitIntervalSec=0
+
+[Service]
+Type=simple
+ExecStart=/usr/local/libexec/vpn-split/vpnsplitd --config /etc/vpn-split/config.toml
+Restart=always
+RestartSec=2
+Sockets=vpn-split.socket
+StateDirectory=vpn-split
+StateDirectoryMode=0700
+RuntimeDirectory=vpn-split
+RuntimeDirectoryMode=0755
+RuntimeDirectoryPreserve=yes
+ConfigurationDirectory=vpn-split
+ConfigurationDirectoryMode=0700
+UMask=0077
+TimeoutStopSec=15
+AmbientCapabilities=CAP_NET_ADMIN CAP_NET_RAW CAP_NET_BIND_SERVICE CAP_SYS_PTRACE CAP_DAC_READ_SEARCH CAP_CHOWN
+CapabilityBoundingSet=CAP_NET_ADMIN CAP_NET_RAW CAP_NET_BIND_SERVICE CAP_SYS_PTRACE CAP_DAC_READ_SEARCH CAP_CHOWN
+NoNewPrivileges=true
+ProtectSystem=full
+ProtectHome=read-only
+PrivateTmp=true
+ReadWritePaths=/var/lib/vpn-split /run/vpn-split /etc/vpn-split
+LimitNOFILE=65536
+
+[Install]
+WantedBy=multi-user.target

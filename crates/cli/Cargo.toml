@@ -1,0 +1,18 @@
+[package]
+name = "vpnsplit-cli"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "vpnctl"
+path = "src/main.rs"
+
+[dependencies]
+vpnsplit-core = { path = "../core" }
+anyhow.workspace = true
+clap.workspace = true
+serde_json.workspace = true
+chrono.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true

@@ -1,0 +1,10 @@
+[Unit]
+Description=Restart vpn-split after sleep/resume
+After=suspend.target hibernate.target hybrid-sleep.target
+
+[Service]
+Type=oneshot
+ExecStart=/usr/bin/systemctl try-restart vpn-split.service
+
+[Install]
+WantedBy=suspend.target hibernate.target hybrid-sleep.target

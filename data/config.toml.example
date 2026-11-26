@@ -1,0 +1,46 @@
+# vpn-split daemon configuration.
+# The install script places this at /etc/vpn-split/config.toml (mode 0600).
+
+# Provider subscription. The real URL and HWID are secrets; keep this file 0600.
+subscription_url = ""
+# Refresh interval, hours.
+subscription_refresh_hours = 6
+# Reuse the Incy HWID on migration. If empty, a stable UUID is generated in
+# /var/lib/vpn-split/device_id. The provider has a device limit.
+hwid = ""
+
+mihomo_bin = "/usr/local/libexec/vpn-split/mihomo"
+config_dir = "/etc/vpn-split"
+state_dir = "/var/lib/vpn-split"
+runtime_dir = "/run/vpn-split"
+
+mixed_port = 7890
+api_port = 9090
+api_secret = ""
+
+tun_enable = true
+tun_device = "vpnsplit0"
+
+# all | include | exclude
+app_scope = "include"
+# proxy | direct
+default_route = "proxy"
+ru_direct = true
+# off | normal | aggressive
+learning = "normal"
+
+direct_dns = ["https://1.1.1.1/dns-query"]
+proxy_dns = ["https://1.1.1.1/dns-query"]
+geodata_mode = true
+# Drop external IPv6 while the service runs (IPv6 is not tunneled yet).
+ipv6_block = true
+# Always-direct management/LAN ranges, before app/domain rules.
+management_bypass = ["127.0.0.0/8", "192.168.0.0/16", "10.0.0.0/8", "172.16.0.0/12", "169.254.0.0/16"]
+
+# If a manually selected server stops answering, switch to the fastest alive
+# server from the automatic group and send a desktop notice through the tray.
+server_failover = true
+server_health_interval_secs = 12
+server_failover_failures = 2
+server_manual_grace_secs = 30
+server_failover_cooldown_secs = 60

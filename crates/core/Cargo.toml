@@ -1,0 +1,23 @@
+[package]
+name = "vpnsplit-core"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+serde.workspace = true
+serde_json.workspace = true
+serde_yaml.workspace = true
+ureq.workspace = true
+rusqlite.workspace = true
+regex.workspace = true
+url.workspace = true
+base64.workspace = true
+percent-encoding.workspace = true
+thiserror.workspace = true
+chrono.workspace = true
+uuid.workspace = true
+tracing.workspace = true
+
+[dev-dependencies]
+anyhow.workspace = true

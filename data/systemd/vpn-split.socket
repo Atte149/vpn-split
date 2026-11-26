@@ -1,0 +1,15 @@
+[Unit]
+Description=vpn-split control socket
+Documentation=file:///usr/local/share/doc/vpn-split/
+
+[Socket]
+ListenStream=/run/vpn-split/control.sock
+Service=vpn-split.service
+SocketMode=0660
+SocketUser=root
+SocketGroup=wheel
+DirectoryMode=0755
+RemoveOnStop=yes
+
+[Install]
+WantedBy=sockets.target

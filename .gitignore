@@ -1,0 +1,9 @@
+/target
+/research/mihomo
+/research/mihomo.gz
+/data/geodata/*.dat
+/data/geodata/*.metadb
+*.log
+__pycache__/
+
+/ui-prototype/target

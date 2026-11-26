@@ -1,0 +1,14 @@
+[Desktop Entry]
+Type=Application
+Name=VPN Split
+GenericName=Split tunneling client
+GenericName[ru]=Клиент раздельного туннелирования
+Comment=Route selected applications and domains through a VPN
+Comment[ru]=Направляет выбранные приложения и домены через VPN
+Exec=vpn-split-ui
+Icon=io.github.vpnsplit.UiPrototype
+Terminal=false
+Categories=Network;GTK;
+Keywords=vpn;proxy;tunnel;split;routing;VPN;туннель;маршрутизация;
+StartupNotify=true
+StartupWMClass=io.github.vpnsplit.UiPrototype
