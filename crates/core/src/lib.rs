@@ -1,6 +1,7 @@
 //! Core logic for vpn-split: models, subscription parsing, mihomo config
 //! generation, and the learning policy.
 
+pub mod antigravity;
 pub mod apps;
 pub mod learning;
 pub mod mihomo;

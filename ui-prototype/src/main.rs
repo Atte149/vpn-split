@@ -3,6 +3,7 @@
 //! The prototype talks to a DaemonClient trait. The real control socket is the
 //! default; set VPNSPLIT_CLIENT=mock to develop without a daemon.
 
+mod antigravity;
 mod app;
 mod app_match;
 mod client;

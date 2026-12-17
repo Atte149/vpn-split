@@ -9,7 +9,7 @@ use std::rc::Rc;
 use adw::prelude::*;
 
 use crate::client::DaemonClient;
-use crate::ui::{apps, dashboard, domains, learning, logs, routes, servers, settings, Ctx, Page};
+use crate::ui::{apps, dashboard, domains, learning, logs, routes, servers, settings, unlocker, Ctx, Page};
 
 fn nav_row(icon: &str, label: &str) -> gtk::ListBoxRow {
     let row = gtk::ListBoxRow::new();
@@ -73,6 +73,11 @@ pub fn build(app: &adw::Application, client: Rc<dyn DaemonClient>) -> adw::Appli
             "Настройки",
             "preferences-system-symbolic",
             settings::build(ctx.clone()),
+        ),
+        (
+            "Antigravity",
+            "security-high-symbolic",
+            unlocker::build(ctx.clone()),
         ),
     ];
 

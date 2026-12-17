@@ -6,6 +6,9 @@ use anyhow::{bail, Context};
 use clap::{Parser, Subcommand};
 use serde_json::{json, Value};
 
+use vpnsplit_core::antigravity::{
+    self, ANTIGRAVITY_APP_ID, ANTIGRAVITY_APP_NAME, ANTIGRAVITY_GATE_DOMAINS,
+};
 use vpnsplit_core::model::AppRule;
 use vpnsplit_core::paths::DaemonPaths;
 use vpnsplit_core::subscription::{self, SubscriptionHeaders};
@@ -65,6 +68,32 @@ enum Command {
     /// Read the mihomo log tail.
     Logs {
         #[arg(long, default_value_t = 100)]
+        lines: usize,
+    },
+    /// Manage native Antigravity Unlocker integration via vpn-split.
+    Antigravity {
+        #[command(subcommand)]
+        command: AntigravityCommand,
+    },
+}
+
+#[derive(Subcommand)]
+enum AntigravityCommand {
+    /// Show Antigravity binary patch state, vpn-split routing, and gate logs.
+    Status {
+        #[arg(long, default_value_t = 25)]
+        lines: usize,
+    },
+    /// Patch Antigravity binaries/IDE, clear AG_LS_PROXY, and bind gate routing to VPN.
+    Patch {
+        #[arg(long)]
+        no_routing: bool,
+    },
+    /// Revert Antigravity binary/IDE patches.
+    Unpatch,
+    /// Show parsed gate log events (ResponseID / 400 refusals).
+    Logs {
+        #[arg(long, default_value_t = 30)]
         lines: usize,
     },
 }
@@ -231,8 +260,160 @@ fn main() -> anyhow::Result<()> {
             &socket,
             json!({ "cmd": "logs_tail", "lines": lines }),
         )?),
+        Command::Antigravity { command } => handle_antigravity(&socket, command)?,
     }
     Ok(())
+}
+
+fn handle_antigravity(socket: &Path, command: AntigravityCommand) -> anyhow::Result<()> {
+    match command {
+        AntigravityCommand::Status { lines } => {
+            let status = antigravity::collect_status(lines);
+            let routing = inspect_daemon_antigravity_routing(socket);
+            print(&json!({
+                "status": status,
+                "routing": routing,
+            }));
+        }
+        AntigravityCommand::Patch { no_routing } => {
+            let targets = antigravity::discover_targets();
+            let mut outcomes = Vec::new();
+            for (path, kind) in targets {
+                match antigravity::patch_target(&path, kind) {
+                    Ok(out) => outcomes.push(json!(out)),
+                    Err(err) => outcomes.push(json!({
+                        "target": path.display().to_string(),
+                        "changed": false,
+                        "error": err,
+                    })),
+                }
+            }
+            let env_cleaned = antigravity::cleanup_legacy_environment();
+            let routing = if no_routing {
+                json!({ "synced": false, "skipped": true })
+            } else {
+                sync_daemon_antigravity_routing(socket)
+            };
+            print(&json!({
+                "outcomes": outcomes,
+                "legacy_env_cleaned": env_cleaned,
+                "routing": routing,
+                "status": antigravity::collect_status(15),
+            }));
+        }
+        AntigravityCommand::Unpatch => {
+            let targets = antigravity::discover_targets();
+            let mut outcomes = Vec::new();
+            for (path, kind) in targets {
+                match antigravity::unpatch_target(&path, kind) {
+                    Ok(out) => outcomes.push(json!(out)),
+                    Err(err) => outcomes.push(json!({
+                        "target": path.display().to_string(),
+                        "changed": false,
+                        "error": err,
+                    })),
+                }
+            }
+            print(&json!({
+                "outcomes": outcomes,
+                "status": antigravity::collect_status(10),
+            }));
+        }
+        AntigravityCommand::Logs { lines } => {
+            let gate = antigravity::inspect_gate_logs(lines);
+            print(&json!(gate));
+        }
+    }
+    Ok(())
+}
+
+fn inspect_daemon_antigravity_routing(socket: &Path) -> Value {
+    let Ok(apps_data) = call(socket, json!({ "cmd": "apps_list" })) else {
+        return json!({ "daemon_reachable": false, "app_enabled": false, "domains_pinned": false });
+    };
+    let app_enabled = apps_data
+        .get("apps")
+        .and_then(Value::as_array)
+        .and_then(|arr| {
+            arr.iter()
+                .find(|a| a.get("id").and_then(Value::as_str) == Some(ANTIGRAVITY_APP_ID))
+        })
+        .and_then(|a| a.get("enabled").and_then(Value::as_bool))
+        .unwrap_or(false);
+
+    let domains_pinned = call(socket, json!({ "cmd": "domains_list" }))
+        .ok()
+        .and_then(|d| {
+            d.get("domains").and_then(Value::as_array).map(|arr| {
+                ANTIGRAVITY_GATE_DOMAINS.iter().all(|needle| {
+                    arr.iter().any(|item| {
+                        item.get("key").and_then(Value::as_str) == Some(*needle)
+                            && item.get("route").and_then(Value::as_str) == Some("proxy")
+                    })
+                })
+            })
+        })
+        .unwrap_or(false);
+
+    json!({
+        "daemon_reachable": true,
+        "app_enabled": app_enabled,
+        "domains_pinned": domains_pinned,
+    })
+}
+
+fn sync_daemon_antigravity_routing(socket: &Path) -> Value {
+    let Ok(apps_data) = call(socket, json!({ "cmd": "apps_list" })) else {
+        return json!({ "synced": false, "error": "vpnsplitd socket unreachable" });
+    };
+    let existing = apps_data
+        .get("apps")
+        .and_then(Value::as_array)
+        .and_then(|arr| {
+            arr.iter()
+                .find(|a| a.get("id").and_then(Value::as_str) == Some(ANTIGRAVITY_APP_ID))
+        });
+
+    let app_res = match existing {
+        None => {
+            let home_bin_regex = antigravity::default_agy_path_regex();
+            call(
+                socket,
+                json!({
+                    "cmd": "apps_add",
+                    "id": ANTIGRAVITY_APP_ID,
+                    "name": ANTIGRAVITY_APP_NAME,
+                    "process_names": ["agy"],
+                    "process_path_regex": [home_bin_regex],
+                }),
+            )
+        }
+        Some(rule) if rule.get("enabled").and_then(Value::as_bool) != Some(true) => call(
+            socket,
+            json!({
+                "cmd": "apps_update",
+                "id": ANTIGRAVITY_APP_ID,
+                "enabled": true,
+            }),
+        ),
+        Some(_) => Ok(Value::Null),
+    };
+
+    let domains_res = call(
+        socket,
+        json!({
+            "cmd": "domains_add_many",
+            "keys": ANTIGRAVITY_GATE_DOMAINS,
+            "route": "proxy",
+            "pinned": true,
+        }),
+    );
+
+    json!({
+        "synced": app_res.is_ok() && domains_res.is_ok(),
+        "app_error": app_res.err().map(|e| e.to_string()),
+        "domains_error": domains_res.err().map(|e| e.to_string()),
+    })
 }
 
 fn split_keys(values: &[String]) -> Vec<String> {
