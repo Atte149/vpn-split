@@ -1,6 +1,7 @@
 mod config;
 mod guard;
 mod health;
+mod routing;
 mod control;
 mod learning;
 mod notices;
@@ -141,6 +142,20 @@ async fn main() -> anyhow::Result<()> {
     let mut supervisor_task = tokio::spawn(async move {
         supervisor.run(log_tx, supervisor_shutdown, restart_rx).await
     });
+
+    let _routing_guard: Arc<Mutex<Option<routing::RoutingGuard>>> = Arc::new(Mutex::new(None));
+    if config.tun_enable {
+        let routing_slot = _routing_guard.clone();
+        tokio::task::spawn_blocking(move || match routing::install_rules() {
+            Ok(guard) => {
+                *routing_slot.lock().expect("routing guard") = Some(guard);
+                info!("installed LAN-socket routing rules");
+            }
+            Err(err) => {
+                warn!(%err, "failed to install LAN-socket routing rules");
+            }
+        });
+    }
 
     let api = MihomoApi::new(
         format!("http://127.0.0.1:{}", config.api_port),
