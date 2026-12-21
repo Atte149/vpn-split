@@ -18,6 +18,8 @@ pub struct AntigravityStatus {
     pub targets: Vec<TargetStatus>,
     pub legacy_env_present: bool,
     pub legacy_services_active: Vec<String>,
+    #[serde(default)]
+    pub legacy_hosts_present: bool,
     pub autopatch_enabled: bool,
     pub gate: GateTelemetry,
 }
@@ -198,13 +200,14 @@ pub fn format_report(snap: &AntigravitySnapshot, vpn: Option<&Status>) -> String
         if snap.status.autopatch_enabled { "вкл" } else { "выкл" }
     ));
     out.push_str(&format!(
-        "Legacy окружение AG_LS_PROXY: {}, legacy сервисы: {}\n",
+        "Legacy окружение AG_LS_PROXY: {}, legacy сервисы: {}, legacy hosts-блок: {}\n",
         if snap.status.legacy_env_present { "присутствует" } else { "очищено" },
         if snap.status.legacy_services_active.is_empty() {
             "нет".to_string()
         } else {
             snap.status.legacy_services_active.join(", ")
-        }
+        },
+        if snap.status.legacy_hosts_present { "присутствует" } else { "нет" }
     ));
     for t in &snap.status.targets {
         out.push_str(&format!(
@@ -244,6 +247,7 @@ mod tests {
             "autopatch_enabled": true,
             "legacy_env_present": false,
             "legacy_services_active": [],
+            "legacy_hosts_present": false,
             "targets": [
               {
                 "path": "/home/u/.local/bin/agy",
@@ -270,6 +274,7 @@ mod tests {
         let parsed: AntigravitySnapshot = serde_json::from_str(raw).unwrap();
         assert_eq!(parsed.status.gate.verdict, "working");
         assert!(parsed.routing.domains_pinned);
+        assert!(!parsed.status.legacy_hosts_present);
         assert_eq!(parsed.status.targets.len(), 1);
     }
 }

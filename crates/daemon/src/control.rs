@@ -110,6 +110,7 @@ enum Command {
     Pin { key: String, route: String },
     Unpin { key: String },
     Stop,
+    AntigravityCleanupHosts,
 }
 
 #[derive(Debug, Serialize)]
@@ -520,6 +521,15 @@ fn dispatch(command: Command, state: &ControlState, peer_uid: u32) -> Response {
         Command::Stop => {
             let _ = state.shutdown.send(true);
             Response::ok(json!({ "stopping": true }))
+        }
+        Command::AntigravityCleanupHosts => {
+            match vpnsplit_core::antigravity::cleanup_legacy_hosts() {
+                Ok(outcome) => match serde_json::to_value(outcome) {
+                    Ok(value) => Response::ok(value),
+                    Err(err) => Response::err(err.to_string()),
+                },
+                Err(err) => Response::err(err),
+            }
         }
     }
 }

@@ -32,6 +32,9 @@ const PROXY_VAR_ORIG: &[u8; 11] = b"https_proxy";
 const JS_BACKUP_EXT: &str = ".ag_backup";
 const TEMP_SUFFIX: &str = ".vpnsplit.tmp";
 const LOG_TAIL_BYTES: u64 = 256 * 1024;
+const LEGACY_HOSTS_BEGIN: &str = "# BEGIN ANTIGRAVITY-BYPASS-RUSSIA";
+const LEGACY_HOSTS_END: &str = "# END ANTIGRAVITY-BYPASS-RUSSIA";
+pub const SYSTEM_HOSTS_PATH: &str = "/etc/hosts";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -102,8 +105,18 @@ pub struct AntigravityStatus {
     pub targets: Vec<TargetStatus>,
     pub legacy_env_present: bool,
     pub legacy_services_active: Vec<String>,
+    pub legacy_hosts_present: bool,
     pub autopatch_enabled: bool,
     pub gate: GateTelemetry,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct HostsCleanup {
+    pub path: String,
+    pub changed: bool,
+    pub removed_lines: usize,
+    pub backup: Option<String>,
+    pub message: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -339,6 +352,100 @@ fn patch_ide_js(path: &Path) -> Result<PatchOutcome, String> {
     })
 }
 
+pub fn legacy_hosts_present() -> bool {
+    fs::read_to_string(SYSTEM_HOSTS_PATH)
+        .map(|text| strip_legacy_hosts_block(&text).is_some())
+        .unwrap_or(false)
+}
+
+/// Strip the `# BEGIN/END ANTIGRAVITY-BYPASS-RUSSIA` block from `/etc/hosts`
+/// text. The legacy standalone bypass wrote it to pin the Antigravity gate
+/// hosts to a fixed relay IP; left behind after moving to vpn-split it shadows
+/// both glibc and mihomo (`use-hosts: true`) DNS, so gate traffic never
+/// follows the VPN route. Lines outside the block are preserved verbatim.
+pub fn strip_legacy_hosts_block(text: &str) -> Option<(String, usize)> {
+    let mut out = String::with_capacity(text.len());
+    let mut in_block = false;
+    let mut removed = 0usize;
+    for line in text.split_inclusive('\n') {
+        let trimmed = line.trim();
+        if in_block {
+            removed += 1;
+            if trimmed == LEGACY_HOSTS_END {
+                in_block = false;
+            }
+            continue;
+        }
+        if trimmed == LEGACY_HOSTS_BEGIN {
+            in_block = true;
+            removed += 1;
+            continue;
+        }
+        // Stray END marker left by an interrupted rewrite: drop just the marker.
+        if trimmed == LEGACY_HOSTS_END {
+            removed += 1;
+            continue;
+        }
+        out.push_str(line);
+    }
+    if removed == 0 {
+        None
+    } else {
+        Some((out, removed))
+    }
+}
+
+pub fn cleanup_legacy_hosts() -> Result<HostsCleanup, String> {
+    cleanup_legacy_hosts_at(Path::new(SYSTEM_HOSTS_PATH))
+}
+
+pub fn cleanup_legacy_hosts_at(path: &Path) -> Result<HostsCleanup, String> {
+    let raw = match fs::read(path) {
+        Ok(raw) => raw,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+            return Ok(HostsCleanup {
+                path: path.display().to_string(),
+                changed: false,
+                removed_lines: 0,
+                backup: None,
+                message: "Файл hosts не найден".into(),
+            });
+        }
+        Err(err) => return Err(format!("read {}: {err}", path.display())),
+    };
+    let text = String::from_utf8_lossy(&raw);
+    let Some((stripped, removed_lines)) = strip_legacy_hosts_block(&text) else {
+        return Ok(HostsCleanup {
+            path: path.display().to_string(),
+            changed: false,
+            removed_lines: 0,
+            backup: None,
+            message: "Legacy-блок ANTIGRAVITY-BYPASS-RUSSIA не найден".into(),
+        });
+    };
+    let backup = hosts_backup_path(path);
+    if !backup.exists() {
+        fs::copy(path, &backup)
+            .map_err(|err| format!("backup {}: {err}", backup.display()))?;
+    }
+    write_atomic_preserve_mode(path, stripped.as_bytes())
+        .map_err(|err| format!("write {}: {err}", path.display()))?;
+
+    Ok(HostsCleanup {
+        path: path.display().to_string(),
+        changed: true,
+        removed_lines,
+        backup: Some(backup.display().to_string()),
+        message: format!("Удалён legacy-блок ANTIGRAVITY-BYPASS-RUSSIA ({removed_lines} строк)"),
+    })
+}
+
+fn hosts_backup_path(target: &Path) -> PathBuf {
+    let mut s = target.as_os_str().to_os_string();
+    s.push(".vpnsplit.bak");
+    PathBuf::from(s)
+}
+
 pub fn cleanup_legacy_environment() -> bool {
     let env_file = legacy_env_file();
     let mut changed = false;
@@ -482,6 +589,7 @@ pub fn collect_status(max_events: usize) -> AntigravityStatus {
         targets,
         legacy_env_present: legacy_env_file().is_file(),
         legacy_services_active: active_legacy_services(),
+        legacy_hosts_present: legacy_hosts_present(),
         autopatch_enabled: is_autopatch_enabled(),
         gate: inspect_gate_logs(max_events),
     }
@@ -680,5 +788,55 @@ mod tests {
 
         let ev2 = classify_log_line("cli.log", ref_line).unwrap();
         assert_eq!(ev2.kind, GateEventKind::RegionRefused);
+    }
+
+    #[test]
+    fn strips_only_the_legacy_hosts_block() {
+        let original = "# header\n127.0.0.1 localhost\n# BEGIN ANTIGRAVITY-BYPASS-RUSSIA\n5.175.161.3 daily-cloudcode-pa.googleapis.com\n5.175.161.3 generativelanguage.googleapis.com\n# END ANTIGRAVITY-BYPASS-RUSSIA\n172.17.0.1 docker\n";
+        let (stripped, removed) = strip_legacy_hosts_block(original).unwrap();
+        assert_eq!(removed, 4);
+        assert_eq!(
+            stripped,
+            "# header\n127.0.0.1 localhost\n172.17.0.1 docker\n"
+        );
+        assert!(strip_legacy_hosts_block(&stripped).is_none());
+    }
+
+    #[test]
+    fn strips_truncated_legacy_hosts_block_to_eof() {
+        let original = "127.0.0.1 localhost\n# BEGIN ANTIGRAVITY-BYPASS-RUSSIA\n5.175.161.3 daily-cloudcode-pa.googleapis.com\n";
+        let (stripped, removed) = strip_legacy_hosts_block(original).unwrap();
+        assert_eq!(removed, 2);
+        assert_eq!(stripped, "127.0.0.1 localhost\n");
+    }
+
+    #[test]
+    fn cleanup_removes_block_backs_up_and_keeps_mode() {
+        let dir = std::env::temp_dir().join(format!("vpnsplit-hosts-test-{}", std::process::id()));
+        let _ = fs::create_dir_all(&dir);
+        let hosts = dir.join("hosts");
+        let payload = "127.0.0.1 localhost\n# BEGIN ANTIGRAVITY-BYPASS-RUSSIA\n5.175.161.3 aicode.googleapis.com\n# END ANTIGRAVITY-BYPASS-RUSSIA\n";
+        fs::write(&hosts, payload).unwrap();
+        fs::set_permissions(&hosts, fs::Permissions::from_mode(0o644)).unwrap();
+
+        let res = cleanup_legacy_hosts_at(&hosts).unwrap();
+        assert!(res.changed);
+        assert_eq!(res.removed_lines, 3);
+        assert_eq!(
+            fs::read_to_string(hosts_backup_path(&hosts)).unwrap(),
+            payload
+        );
+        assert_eq!(
+            fs::read_to_string(&hosts).unwrap(),
+            "127.0.0.1 localhost\n"
+        );
+        let mode = fs::metadata(&hosts).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o644);
+
+        let again = cleanup_legacy_hosts_at(&hosts).unwrap();
+        assert!(!again.changed);
+        assert_eq!(again.removed_lines, 0);
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }

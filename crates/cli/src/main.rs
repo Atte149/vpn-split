@@ -289,6 +289,16 @@ fn handle_antigravity(socket: &Path, command: AntigravityCommand) -> anyhow::Res
                 }
             }
             let env_cleaned = antigravity::cleanup_legacy_environment();
+            let hosts_cleanup = call(socket, json!({ "cmd": "antigravity_cleanup_hosts" }))
+                .unwrap_or_else(|err| {
+                    json!({
+                        "path": "/etc/hosts",
+                        "changed": false,
+                        "removed_lines": 0,
+                        "backup": null,
+                        "error": err.to_string(),
+                    })
+                });
             let routing = if no_routing {
                 json!({ "synced": false, "skipped": true })
             } else {
@@ -297,6 +307,7 @@ fn handle_antigravity(socket: &Path, command: AntigravityCommand) -> anyhow::Res
             print(&json!({
                 "outcomes": outcomes,
                 "legacy_env_cleaned": env_cleaned,
+                "hosts_cleanup": hosts_cleanup,
                 "routing": routing,
                 "status": antigravity::collect_status(15),
             }));

@@ -65,6 +65,16 @@ async fn main() -> anyhow::Result<()> {
 
     harden_runtime_permissions(&paths);
 
+    match vpnsplit_core::antigravity::cleanup_legacy_hosts() {
+        Ok(outcome) if outcome.changed => info!(
+            removed_lines = outcome.removed_lines,
+            backup = outcome.backup.as_deref().unwrap_or("-"),
+            "cleaned legacy ANTIGRAVITY-BYPASS-RUSSIA /etc/hosts block"
+        ),
+        Ok(_) => {}
+        Err(err) => warn!(%err, "failed to clean legacy /etc/hosts block"),
+    }
+
     let store = Arc::new(Mutex::new(SqliteStore::open(&paths.database())?));
     {
         let store = store.lock().expect("store");

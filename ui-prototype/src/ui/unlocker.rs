@@ -121,7 +121,7 @@ pub fn build(ctx: Ctx) -> Page {
     actions_row.add_suffix(&btn_box);
 
     let legacy_row = adw::ActionRow::builder()
-        .title("Старые сервисы ag_unlocker / ag_proxy")
+        .title("Старые сервисы / hosts-блок bypass")
         .subtitle("Не обнаружены")
         .build();
     let legacy_btn = widgets::text_button("Отключить legacy");
@@ -219,13 +219,17 @@ pub fn build(ctx: Ctx) -> Page {
             autopatch_switch.set_active(snap.status.autopatch_enabled);
             suppress.set(false);
 
-            let has_legacy =
-                snap.status.legacy_env_present || !snap.status.legacy_services_active.is_empty();
+            let has_legacy = snap.status.legacy_env_present
+                || snap.status.legacy_hosts_present
+                || !snap.status.legacy_services_active.is_empty();
             legacy_row.set_visible(has_legacy);
             if has_legacy {
                 let mut parts = Vec::new();
                 if snap.status.legacy_env_present {
                     parts.push("файл AG_LS_PROXY".to_string());
+                }
+                if snap.status.legacy_hosts_present {
+                    parts.push("блок ANTIGRAVITY-BYPASS-RUSSIA в /etc/hosts".to_string());
                 }
                 if !snap.status.legacy_services_active.is_empty() {
                     parts.push(snap.status.legacy_services_active.join(", "));
