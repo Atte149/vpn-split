@@ -20,9 +20,14 @@ use serde::{Deserialize, Serialize};
 
 pub const ANTIGRAVITY_APP_ID: &str = "agy";
 pub const ANTIGRAVITY_APP_NAME: &str = "Antigravity CLI";
+pub const ANTIGRAVITY_GUI_APP_ID: &str = "antigravity-gui";
+pub const ANTIGRAVITY_GUI_APP_NAME: &str = "Antigravity GUI";
+pub const ANTIGRAVITY_H2_KEEPALIVE_APP_ID: &str = "antigravity-h2-keepalive";
+pub const ANTIGRAVITY_H2_KEEPALIVE_APP_NAME: &str = "Antigravity H2 keepalive";
 pub const ANTIGRAVITY_GATE_DOMAINS: &[&str] = &[
     "daily-cloudcode-pa.googleapis.com",
     "cloudcode-pa.googleapis.com",
+    "generativelanguage.googleapis.com",
 ];
 
 const INELIGIBLE_FROM: &[u8; 10] = b"ineligible";
@@ -141,6 +146,56 @@ pub fn default_agy_path_regex() -> String {
     )
 }
 
+/// Process paths of the desktop app and the language server it spawns. The
+/// language server is the process that talks to the Google gate, so both are
+/// listed for the daemon app include-list.
+pub fn default_gui_path_regexes() -> Vec<String> {
+    let home = regex::escape(&home_dir().display().to_string());
+    vec![
+        format!("^{home}/\\.local/share/antigravity/antigravity-app$"),
+        format!("^{home}/\\.local/share/antigravity/resources/bin/language_server$"),
+    ]
+}
+
+pub fn gui_install_present() -> bool {
+    home_dir()
+        .join(".local/share/antigravity/antigravity-app")
+        .is_file()
+}
+
+/// The keepalive proxy runs from a dedicated hardlink of the Node binary so
+/// vpn-split can match its upstream sockets by an exact process path without
+/// routing every unrelated `node` process through the tunnel.
+pub fn keepalive_binary() -> PathBuf {
+    home_dir().join(".local/share/antigravity-h2-keepalive/agy-h2-keepalive")
+}
+
+pub fn default_keepalive_path_regex() -> String {
+    format!(
+        "^{}$",
+        regex::escape(&keepalive_binary().display().to_string())
+    )
+}
+
+pub fn keepalive_install_present() -> bool {
+    keepalive_binary().is_file()
+}
+
+fn push_discovered(
+    found: &mut Vec<(PathBuf, TargetKind)>,
+    path: PathBuf,
+    kind: TargetKind,
+) {
+    if !path.is_file() {
+        return;
+    }
+    if let Ok(canon) = fs::canonicalize(&path) {
+        if !found.iter().any(|(existing, _)| existing == &canon) {
+            found.push((canon, kind));
+        }
+    }
+}
+
 pub fn legacy_env_file() -> PathBuf {
     home_dir().join(".config/environment.d/ag-unlocker.conf")
 }
@@ -154,13 +209,7 @@ pub fn discover_targets() -> Vec<(PathBuf, TargetKind)> {
         PathBuf::from("/usr/local/bin/agy"),
     ];
     for p in cli_candidates {
-        if p.is_file() {
-            if let Ok(canon) = fs::canonicalize(&p) {
-                if !found.iter().any(|(existing, _)| existing == &canon) {
-                    found.push((canon, TargetKind::CliBinary));
-                }
-            }
-        }
+        push_discovered(&mut found, p, TargetKind::CliBinary);
     }
 
     let ide_roots = [
@@ -175,11 +224,15 @@ pub fn discover_targets() -> Vec<(PathBuf, TargetKind)> {
             "resources/app/dist/main.js",
             "resources/app/extensions/antigravity/dist/extension.js",
         ] {
-            let p = root.join(rel);
-            if p.is_file() {
-                found.push((p, TargetKind::IdeJs));
-            }
+            push_discovered(&mut found, root.join(rel), TargetKind::IdeJs);
         }
+        // Antigravity 2.4+ desktop: the auth/eligibility check moved out of
+        // the Electron JS bundle into this Go language-server binary.
+        push_discovered(
+            &mut found,
+            root.join("resources/bin/language_server"),
+            TargetKind::CliBinary,
+        );
     }
 
     found
@@ -187,10 +240,15 @@ pub fn discover_targets() -> Vec<(PathBuf, TargetKind)> {
 
 pub fn inspect_target(path: &Path, kind: TargetKind) -> std::io::Result<TargetStatus> {
     let meta = fs::metadata(path)?;
-    let bytes = fs::read(path)?;
-    let ineligible_count = count_subslice(&bytes, INELIGIBLE_FROM);
-    let inexigible_count = count_subslice(&bytes, INELIGIBLE_TO);
-    let legacy_proxy_var_count = count_subslice(&bytes, PROXY_VAR_LEGACY);
+    let patterns: [&[u8]; 3] = [
+        INELIGIBLE_FROM as &[u8],
+        INELIGIBLE_TO as &[u8],
+        PROXY_VAR_LEGACY as &[u8],
+    ];
+    let counts = count_file_patterns(path, &patterns)?;
+    let ineligible_count = counts[0];
+    let inexigible_count = counts[1];
+    let legacy_proxy_var_count = counts[2];
 
     let state = match kind {
         TargetKind::CliBinary => {
@@ -687,6 +745,42 @@ fn count_subslice(haystack: &[u8], needle: &[u8]) -> usize {
         .count()
 }
 
+/// Count several signatures in a large file without loading the whole binary
+/// into memory. Status polling runs while the GUI language server is 285 MB
+/// and the CLI binary is another 360 MB, so reading both in full every time is
+/// wasteful. The overlap carry keeps signatures that cross a chunk boundary
+/// counted exactly once.
+fn count_file_patterns(path: &Path, patterns: &[&[u8]]) -> std::io::Result<Vec<usize>> {
+    let mut file = File::open(path)?;
+    let overlap = patterns
+        .iter()
+        .map(|p| p.len())
+        .max()
+        .unwrap_or(0)
+        .saturating_sub(1);
+    let mut counts = vec![0usize; patterns.len()];
+    let mut carry = Vec::new();
+    let mut buf = vec![0u8; 1024 * 1024];
+
+    loop {
+        let n = file.read(&mut buf)?;
+        if n == 0 {
+            break;
+        }
+        let mut combined = Vec::with_capacity(carry.len() + n);
+        combined.extend_from_slice(&carry);
+        combined.extend_from_slice(&buf[..n]);
+        for (idx, pattern) in patterns.iter().enumerate() {
+            counts[idx] += count_subslice(&combined, pattern);
+            counts[idx] -= count_subslice(&carry, pattern);
+        }
+        let keep = overlap.min(combined.len());
+        carry.clear();
+        carry.extend_from_slice(&combined[combined.len() - keep..]);
+    }
+    Ok(counts)
+}
+
 fn replace_all_same_len(data: &mut [u8], from: &[u8], to: &[u8]) -> usize {
     debug_assert_eq!(from.len(), to.len());
     if from.is_empty() || data.len() < from.len() {
@@ -836,6 +930,34 @@ mod tests {
         let again = cleanup_legacy_hosts_at(&hosts).unwrap();
         assert!(!again.changed);
         assert_eq!(again.removed_lines, 0);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn counts_signatures_across_chunk_boundaries() {
+        let dir = std::env::temp_dir().join(format!(
+            "vpnsplit-count-test-{}",
+            std::process::id()
+        ));
+        let _ = fs::create_dir_all(&dir);
+        let blob = dir.join("blob.bin");
+        let mut data = vec![b'a'; 1024 * 1024 - 5];
+        data.extend_from_slice(b"ineligible");
+        data.extend_from_slice(b"....inexigible..AG_LS_PROXY..");
+        data.extend_from_slice(b"ineligible");
+        fs::write(&blob, &data).unwrap();
+
+        let counts = count_file_patterns(
+            &blob,
+            &[
+                INELIGIBLE_FROM as &[u8],
+                INELIGIBLE_TO as &[u8],
+                PROXY_VAR_LEGACY as &[u8],
+            ],
+        )
+        .unwrap();
+        assert_eq!(counts, vec![2, 1, 1]);
 
         let _ = fs::remove_dir_all(&dir);
     }

@@ -8,6 +8,8 @@ use serde_json::{json, Value};
 
 use vpnsplit_core::antigravity::{
     self, ANTIGRAVITY_APP_ID, ANTIGRAVITY_APP_NAME, ANTIGRAVITY_GATE_DOMAINS,
+    ANTIGRAVITY_GUI_APP_ID, ANTIGRAVITY_GUI_APP_NAME, ANTIGRAVITY_H2_KEEPALIVE_APP_ID,
+    ANTIGRAVITY_H2_KEEPALIVE_APP_NAME,
 };
 use vpnsplit_core::model::AppRule;
 use vpnsplit_core::paths::DaemonPaths;
@@ -338,19 +340,25 @@ fn handle_antigravity(socket: &Path, command: AntigravityCommand) -> anyhow::Res
     Ok(())
 }
 
-fn inspect_daemon_antigravity_routing(socket: &Path) -> Value {
-    let Ok(apps_data) = call(socket, json!({ "cmd": "apps_list" })) else {
-        return json!({ "daemon_reachable": false, "app_enabled": false, "domains_pinned": false });
-    };
-    let app_enabled = apps_data
+fn app_is_enabled(apps_data: &Value, id: &str) -> bool {
+    apps_data
         .get("apps")
         .and_then(Value::as_array)
         .and_then(|arr| {
             arr.iter()
-                .find(|a| a.get("id").and_then(Value::as_str) == Some(ANTIGRAVITY_APP_ID))
+                .find(|a| a.get("id").and_then(Value::as_str) == Some(id))
         })
         .and_then(|a| a.get("enabled").and_then(Value::as_bool))
-        .unwrap_or(false);
+        .unwrap_or(false)
+}
+
+fn inspect_daemon_antigravity_routing(socket: &Path) -> Value {
+    let Ok(apps_data) = call(socket, json!({ "cmd": "apps_list" })) else {
+        return json!({ "daemon_reachable": false, "app_enabled": false, "domains_pinned": false });
+    };
+    let cli_enabled = app_is_enabled(&apps_data, ANTIGRAVITY_APP_ID);
+    let gui_installed = antigravity::gui_install_present();
+    let gui_enabled = !gui_installed || app_is_enabled(&apps_data, ANTIGRAVITY_GUI_APP_ID);
 
     let domains_pinned = call(socket, json!({ "cmd": "domains_list" }))
         .ok()
@@ -368,47 +376,69 @@ fn inspect_daemon_antigravity_routing(socket: &Path) -> Value {
 
     json!({
         "daemon_reachable": true,
-        "app_enabled": app_enabled,
+        "app_enabled": cli_enabled && gui_enabled,
+        "cli_app_enabled": cli_enabled,
+        "gui_install_present": gui_installed,
+        "gui_app_enabled": gui_enabled,
         "domains_pinned": domains_pinned,
     })
 }
 
-fn sync_daemon_antigravity_routing(socket: &Path) -> Value {
-    let Ok(apps_data) = call(socket, json!({ "cmd": "apps_list" })) else {
-        return json!({ "synced": false, "error": "vpnsplitd socket unreachable" });
-    };
-    let existing = apps_data
-        .get("apps")
-        .and_then(Value::as_array)
-        .and_then(|arr| {
-            arr.iter()
-                .find(|a| a.get("id").and_then(Value::as_str) == Some(ANTIGRAVITY_APP_ID))
-        });
+fn ensure_app_rule(
+    socket: &Path,
+    id: &str,
+    name: &str,
+    process_names: &[&str],
+    path_regexes: Vec<String>,
+) -> anyhow::Result<()> {
+    // `apps_add` upserts: this also refreshes process names/path regexes when
+    // an older rule was created by a previous build.
+    call(
+        socket,
+        json!({
+            "cmd": "apps_add",
+            "id": id,
+            "name": name,
+            "process_names": process_names,
+            "process_path_regex": path_regexes,
+        }),
+    )?;
+    Ok(())
+}
 
-    let app_res = match existing {
-        None => {
-            let home_bin_regex = antigravity::default_agy_path_regex();
-            call(
-                socket,
-                json!({
-                    "cmd": "apps_add",
-                    "id": ANTIGRAVITY_APP_ID,
-                    "name": ANTIGRAVITY_APP_NAME,
-                    "process_names": ["agy"],
-                    "process_path_regex": [home_bin_regex],
-                }),
-            )
-        }
-        Some(rule) if rule.get("enabled").and_then(Value::as_bool) != Some(true) => call(
+fn sync_daemon_antigravity_routing(socket: &Path) -> Value {
+    let mut app_errors = Vec::new();
+    if let Err(err) = ensure_app_rule(
+        socket,
+        ANTIGRAVITY_APP_ID,
+        ANTIGRAVITY_APP_NAME,
+        &["agy"],
+        vec![antigravity::default_agy_path_regex()],
+    ) {
+        app_errors.push(err.to_string());
+    }
+    if antigravity::gui_install_present() {
+        if let Err(err) = ensure_app_rule(
             socket,
-            json!({
-                "cmd": "apps_update",
-                "id": ANTIGRAVITY_APP_ID,
-                "enabled": true,
-            }),
-        ),
-        Some(_) => Ok(Value::Null),
-    };
+            ANTIGRAVITY_GUI_APP_ID,
+            ANTIGRAVITY_GUI_APP_NAME,
+            &["antigravity-app"],
+            antigravity::default_gui_path_regexes(),
+        ) {
+            app_errors.push(err.to_string());
+        }
+    }
+    if antigravity::keepalive_install_present() {
+        if let Err(err) = ensure_app_rule(
+            socket,
+            ANTIGRAVITY_H2_KEEPALIVE_APP_ID,
+            ANTIGRAVITY_H2_KEEPALIVE_APP_NAME,
+            &[],
+            vec![antigravity::default_keepalive_path_regex()],
+        ) {
+            app_errors.push(err.to_string());
+        }
+    }
 
     let domains_res = call(
         socket,
@@ -421,8 +451,8 @@ fn sync_daemon_antigravity_routing(socket: &Path) -> Value {
     );
 
     json!({
-        "synced": app_res.is_ok() && domains_res.is_ok(),
-        "app_error": app_res.err().map(|e| e.to_string()),
+        "synced": app_errors.is_empty() && domains_res.is_ok(),
+        "app_errors": app_errors,
         "domains_error": domains_res.err().map(|e| e.to_string()),
     })
 }
