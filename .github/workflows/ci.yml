@@ -31,6 +31,8 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
+      - uses: dtolnay/rust-toolchain@stable
+
       - name: Install podman
         run: |
           sudo apt-get update
@@ -40,12 +42,14 @@ jobs:
         run: |
           podman build --jobs 2 --memory 6g -t vpn-split-ui-builder:latest \
             -f ui/Containerfile.dev .
-          mkdir -p "$HOME/.cargo"
+          mkdir -p "${CARGO_HOME:-$HOME/.cargo}"
           podman run --rm --security-opt label=disable \
             -v "$PWD/ui:/work" \
-            -v "$HOME/.cargo:/cargo" \
-            -e CARGO_HOME=/cargo \
+            -v "${CARGO_HOME:-$HOME/.cargo}:/cargo" \
+            -v "${RUSTUP_HOME:-$HOME/.rustup}:/rustup" \
+            -e CARGO_HOME=/cargo -e RUSTUP_HOME=/rustup \
             -e CARGO_BUILD_JOBS=4 \
+            -e PATH=/cargo/bin:/usr/local/bin:/usr/bin:/bin \
             -w /work vpn-split-ui-builder:latest \
             bash -lc "cargo test --locked && cargo check --all-targets"
 
