@@ -125,6 +125,7 @@ command -v ip >/dev/null 2>&1 || warn "iproute2 ('ip') not found; LAN-socket rou
 command -v nft >/dev/null 2>&1 || warn "nftables ('nft') not found; IPv6 blocking will be unavailable."
 
 TMPDIR="$(mktemp -d)"
+chmod 0755 "$TMPDIR"
 trap 'rm -rf "$TMPDIR"' EXIT
 
 # Ensure distro-independent group for control socket access
@@ -255,6 +256,7 @@ else
       if [[ -f "$TMPDIR/SHA256SUMS" ]] && grep -q " ${FP_NAME}\$" "$TMPDIR/SHA256SUMS"; then
         (cd "$TMPDIR" && grep " ${FP_NAME}\$" SHA256SUMS | sha256sum -c -)
       fi
+      chmod 0644 "$TMPDIR/$FP_NAME"
       FLATPAK_ASSET="$TMPDIR/$FP_NAME"
     else
       warn "Flatpak asset ${FP_NAME} not found in release ${TAG}; skipping UI install"
@@ -284,6 +286,7 @@ systemctl daemon-reload
 systemctl enable vpn-split.socket
 systemctl disable vpn-split.service 2>/dev/null || true
 systemctl enable vpn-split-resume.service
+systemctl stop vpn-split.service 2>/dev/null || true
 systemctl restart vpn-split.socket || true
 systemctl restart vpn-split.service || true
 
