@@ -6,17 +6,15 @@
 
 use std::fmt;
 
-pub const APP_ID: &str = "io.github.vpnsplit.UiPrototype";
+pub const APP_ID: &str = "io.github.vpnsplit.VpnSplit";
 pub const APP_VERSION: &str = env!("CARGO_PKG_VERSION");
 pub const DEFAULT_SOCKET: &str = "/run/vpn-split/control.sock";
 
 /// State of the tunnel as reported by the daemon.
-///
-/// The prototype renders Disconnected/Connected; the remaining states arrive
-/// only from a live daemon and are part of the wire model.
 #[allow(dead_code)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ConnectionState {
+    Unconfigured,
     Disconnected,
     Connecting,
     Connected,
@@ -28,6 +26,7 @@ pub enum ConnectionState {
 impl ConnectionState {
     pub fn label(self) -> &'static str {
         match self {
+            Self::Unconfigured => "Нужна настройка",
             Self::Disconnected => "Отключено",
             Self::Connecting => "Подключение",
             Self::Connected => "Подключено",
@@ -39,6 +38,7 @@ impl ConnectionState {
 
     pub fn description(self) -> &'static str {
         match self {
+            Self::Unconfigured => "Добавьте ссылку на подписку, ключ или Clash YAML, чтобы запустить туннель.",
             Self::Disconnected => "Трафик не направляется через сервер.",
             Self::Connecting => "Запуск ядра и выбор сервера.",
             Self::Connected => "Выбранные приложения и домены идут через туннель.",
@@ -260,6 +260,8 @@ pub struct TrafficStats {
 #[derive(Debug, Clone)]
 pub struct Status {
     pub connection: ConnectionState,
+    pub configured: bool,
+    pub nft_available: bool,
     pub preset: ModePreset,
     pub server: Option<String>,
     pub server_group: Option<String>,
@@ -277,6 +279,8 @@ impl Default for Status {
     fn default() -> Self {
         Self {
             connection: ConnectionState::Disconnected,
+            configured: true,
+            nft_available: true,
             preset: ModePreset::Selected,
             server: None,
             server_group: None,
@@ -518,15 +522,33 @@ impl Default for RoutingSettings {
     }
 }
 
-/// Editable settings. Secrets are never sent to the UI in clear text by a real
-/// daemon; the prototype only knows whether they are set.
+/// Preview returned by `subscription_validate` / `subscription_set`.
+#[derive(Debug, Clone, Default)]
+pub struct SubscriptionPreview {
+    pub is_url: bool,
+    pub url_masked: String,
+    pub server_count: usize,
+    pub protocols: Vec<String>,
+    pub used_bytes: u64,
+    pub total_bytes: u64,
+    pub expire_at: Option<i64>,
+}
+
+/// Editable settings.
 #[derive(Debug, Clone)]
 pub struct AppSettings {
     pub subscription_url_masked: String,
+    pub subscription_url_set: bool,
+    pub hwid: String,
+    pub subscription_profile: String,
+    pub subscription_user_agent: String,
     pub refresh_hours: u32,
     pub direct_dns: String,
     pub proxy_dns: String,
     pub ipv6_blocked: bool,
+    pub geodata_auto_update: bool,
+    pub geodata_update_hours: u32,
+    pub nft_available: bool,
     pub fail_open: bool,
     pub api_secret_set: bool,
     pub core_path: String,
@@ -538,15 +560,22 @@ impl Default for AppSettings {
     fn default() -> Self {
         Self {
             subscription_url_masked: String::new(),
+            subscription_url_set: false,
+            hwid: String::new(),
+            subscription_profile: "incy".to_string(),
+            subscription_user_agent: String::new(),
             refresh_hours: 6,
             direct_dns: "https://1.1.1.1/dns-query".to_string(),
             proxy_dns: "https://1.1.1.1/dns-query".to_string(),
             ipv6_blocked: true,
+            geodata_auto_update: true,
+            geodata_update_hours: 168,
+            nft_available: true,
             fail_open: true,
             api_secret_set: true,
-            core_path: "/usr/lib/vpn-split/mihomo".to_string(),
+            core_path: "/usr/local/libexec/vpn-split/mihomo".to_string(),
             socket_path: DEFAULT_SOCKET.to_string(),
-            config_path: "/etc/vpn-split/config.yaml".to_string(),
+            config_path: "/etc/vpn-split/config.toml".to_string(),
         }
     }
 }

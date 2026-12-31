@@ -5,10 +5,27 @@ use anyhow::{bail, Context};
 
 const TABLE: &str = "vpn_split_guard";
 
+/// Return true if the `nft` binary is available on this host.
+pub fn nft_available() -> bool {
+    for candidate in ["/usr/sbin/nft", "/usr/bin/nft", "/sbin/nft", "/bin/nft"] {
+        if std::path::Path::new(candidate).exists() {
+            return true;
+        }
+    }
+    if let Ok(path) = std::env::var("PATH") {
+        for dir in std::env::split_paths(&path) {
+            if dir.join("nft").exists() {
+                return true;
+            }
+        }
+    }
+    false
+}
+
 /// Drop IPv6 traffic while the service is active. IPv6 is not tunneled yet;
 /// loopback remains allowed. The table is separate from firewalld.
 pub fn install_ipv6_block() -> anyhow::Result<Ipv6Guard> {
-    let _ = remove_ipv6_block();
+    remove_ipv6_block();
     let rules = r#"
 table inet vpn_split_guard {
   chain output {

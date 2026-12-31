@@ -3,10 +3,14 @@
 
 # Provider subscription. The real URL and HWID are secrets; keep this file 0600.
 subscription_url = ""
+# Compatible client header profile: incy | happ | custom
+subscription_profile = "incy"
+# Custom User-Agent (only used when subscription_profile = "custom")
+subscription_user_agent = ""
 # Refresh interval, hours.
 subscription_refresh_hours = 6
-# Reuse the Incy HWID on migration. If empty, a stable UUID is generated in
-# /var/lib/vpn-split/device_id. The provider has a device limit.
+# Reuse an existing HWID on migration. If empty, a stable UUID is generated in
+# /var/lib/vpn-split/device_id. The provider may enforce a device limit.
 hwid = ""
 
 mihomo_bin = "/usr/local/libexec/vpn-split/mihomo"
@@ -32,6 +36,10 @@ learning = "normal"
 direct_dns = ["https://1.1.1.1/dns-query"]
 proxy_dns = ["https://1.1.1.1/dns-query"]
 geodata_mode = true
+geodata_auto_update = true
+geodata_update_hours = 168
+geodata_geoip_url = "https://github.com/MetaCubeX/meta-rules-dat/releases/download/latest/geoip.dat"
+geodata_geosite_url = "https://github.com/MetaCubeX/meta-rules-dat/releases/download/latest/geosite.dat"
 # Drop external IPv6 while the service runs (IPv6 is not tunneled yet).
 ipv6_block = true
 # Always-direct management/LAN ranges, before app/domain rules.

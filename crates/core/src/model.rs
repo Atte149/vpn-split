@@ -108,6 +108,46 @@ pub struct Server {
     /// Raw `fm` (Incy finalmask) is kept for diagnostics only. mihomo does
     /// not support it; the generator ignores it deliberately.
     pub fragment: Option<serde_json::Value>,
+    #[serde(default)]
+    pub cipher: Option<String>,
+    #[serde(default)]
+    pub alter_id: Option<u16>,
+    #[serde(default)]
+    pub ws_path: Option<String>,
+    #[serde(default)]
+    pub ws_host: Option<String>,
+    #[serde(default)]
+    pub grpc_service: Option<String>,
+    #[serde(default)]
+    pub skip_cert_verify: bool,
+}
+
+/// Compatible client header profile used when fetching subscriptions.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum SubscriptionProfile {
+    #[default]
+    Incy,
+    Happ,
+    Custom,
+}
+
+impl SubscriptionProfile {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Incy => "incy",
+            Self::Happ => "happ",
+            Self::Custom => "custom",
+        }
+    }
+
+    pub fn from_str_lossy(value: &str) -> Self {
+        match value.trim().to_ascii_lowercase().as_str() {
+            "happ" => Self::Happ,
+            "custom" => Self::Custom,
+            _ => Self::Incy,
+        }
+    }
 }
 
 impl Server {

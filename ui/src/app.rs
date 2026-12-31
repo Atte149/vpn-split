@@ -20,13 +20,33 @@ use crate::ui;
 const STYLE: &str = include_str!("../resources/style.css");
 
 pub fn run() -> glib::ExitCode {
-    let app = adw::Application::builder().application_id(APP_ID).build();
+    let start_minimized = Rc::new(Cell::new(std::env::args().any(|arg| arg == "--minimized")));
+    let app = adw::Application::builder()
+        .application_id(APP_ID)
+        .flags(gio::ApplicationFlags::HANDLES_COMMAND_LINE)
+        .build();
     app.connect_startup(|_| load_css());
 
     let window_slot: Rc<RefCell<Option<adw::ApplicationWindow>>> = Rc::new(RefCell::new(None));
     let tray_started = Rc::new(Cell::new(false));
     let tray_available = Rc::new(Cell::new(false));
+    let first_launch = Rc::new(Cell::new(true));
     let (tray_tx, tray_rx) = async_channel::unbounded::<TrayAction>();
+
+    {
+        let first = first_launch.clone();
+        let minimized = start_minimized.clone();
+        app.connect_command_line(move |app, cmdline| {
+            if first.get() {
+                let args = cmdline.arguments();
+                if args.iter().any(|a| a.to_string_lossy() == "--minimized") {
+                    minimized.set(true);
+                }
+            }
+            app.activate();
+            glib::ExitCode::SUCCESS
+        });
+    }
 
     {
         let quit_action = gio::SimpleAction::new("quit", None);
@@ -54,7 +74,10 @@ pub fn run() -> glib::ExitCode {
 
         let client = build_client();
         let window = ui::window::build(app, client.clone());
-        window.present();
+        let is_first = first_launch.replace(false);
+        if !(start_minimized.get() && is_first) {
+            window.present();
+        }
         *window_slot.borrow_mut() = Some(window.clone());
 
         if !tray_started.get() {
@@ -153,6 +176,20 @@ pub fn run() -> glib::ExitCode {
                                     &app,
                                     "VPN Split",
                                     &format!("Не удалось сменить сервер: {error}"),
+                                ),
+                            }
+                        });
+                    }
+                    TrayAction::Reload => {
+                        let client = actions_client.clone();
+                        let app = actions_app.clone();
+                        glib::MainContext::default().spawn_local(async move {
+                            match client.reload_core().await {
+                                Ok(()) => notify(&app, "VPN Split", "Ядро перезагружено"),
+                                Err(error) => notify(
+                                    &app,
+                                    "VPN Split",
+                                    &format!("Не удалось перезагрузить ядро: {error}"),
                                 ),
                             }
                         });

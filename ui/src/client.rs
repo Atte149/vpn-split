@@ -103,8 +103,24 @@ pub trait DaemonClient {
     async fn list_servers(&self) -> Result<Vec<ServerEntry>>;
     async fn select_server(&self, id: &str) -> Result<()>;
     async fn set_server_group(&self, group: &str) -> Result<()>;
+    async fn ping_all_servers(&self) -> Result<()>;
     async fn subscription(&self) -> Result<SubscriptionInfo>;
     async fn refresh_subscription(&self) -> Result<SubscriptionInfo>;
+    async fn validate_subscription(
+        &self,
+        input: &str,
+        hwid: Option<&str>,
+        profile: Option<&str>,
+        user_agent: Option<&str>,
+    ) -> Result<SubscriptionPreview>;
+    async fn set_subscription(
+        &self,
+        input: &str,
+        hwid: Option<&str>,
+        profile: Option<&str>,
+        user_agent: Option<&str>,
+    ) -> Result<SubscriptionPreview>;
+    async fn clear_subscription(&self) -> Result<()>;
 
     async fn routing(&self) -> Result<RoutingSettings>;
     async fn update_routing(&self, settings: RoutingSettings) -> Result<()>;
@@ -116,6 +132,11 @@ pub trait DaemonClient {
 
     async fn connect(&self) -> Result<()>;
     async fn disconnect(&self) -> Result<()>;
+    async fn reload_core(&self) -> Result<()>;
+    async fn update_geodata(&self) -> Result<()>;
+    async fn export_rules(&self) -> Result<String>;
+    async fn import_rules(&self, json: &str) -> Result<()>;
+    async fn diagnostics(&self) -> Result<String>;
 }
 
 /// JSON line protocol client for the root daemon.
@@ -244,6 +265,7 @@ impl DaemonClient for UnixSocketDaemonClient {
             .and_then(Value::as_str)
             .unwrap_or("disconnected")
         {
+            "unconfigured" => ConnectionState::Unconfigured,
             "connected" => ConnectionState::Connected,
             "connecting" => ConnectionState::Connecting,
             "reconnecting" => ConnectionState::Reconnecting,
@@ -259,6 +281,14 @@ impl DaemonClient for UnixSocketDaemonClient {
         let traffic = data.get("traffic").cloned().unwrap_or(Value::Null);
         Ok(Status {
             connection,
+            configured: data
+                .get("configured")
+                .and_then(Value::as_bool)
+                .unwrap_or(connection != ConnectionState::Unconfigured),
+            nft_available: data
+                .get("nft_available")
+                .and_then(Value::as_bool)
+                .unwrap_or(true),
             preset,
             server: string_opt(&data, "server"),
             server_group: string_opt(&data, "server_group"),
@@ -568,6 +598,11 @@ impl DaemonClient for UnixSocketDaemonClient {
         Ok(())
     }
 
+    async fn ping_all_servers(&self) -> Result<()> {
+        self.call(json!({ "cmd": "servers_ping_all" })).await?;
+        Ok(())
+    }
+
     async fn subscription(&self) -> Result<SubscriptionInfo> {
         let data = self.call(json!({ "cmd": "subscription_info" })).await?;
         Ok(subscription_from_value(&data))
@@ -576,6 +611,49 @@ impl DaemonClient for UnixSocketDaemonClient {
     async fn refresh_subscription(&self) -> Result<SubscriptionInfo> {
         self.call(json!({ "cmd": "refresh_subscription" })).await?;
         self.subscription().await
+    }
+
+    async fn validate_subscription(
+        &self,
+        input: &str,
+        hwid: Option<&str>,
+        profile: Option<&str>,
+        user_agent: Option<&str>,
+    ) -> Result<SubscriptionPreview> {
+        let data = self
+            .call(json!({
+                "cmd": "subscription_validate",
+                "input": input,
+                "hwid": hwid,
+                "profile": profile,
+                "user_agent": user_agent,
+            }))
+            .await?;
+        Ok(preview_from_value(&data))
+    }
+
+    async fn set_subscription(
+        &self,
+        input: &str,
+        hwid: Option<&str>,
+        profile: Option<&str>,
+        user_agent: Option<&str>,
+    ) -> Result<SubscriptionPreview> {
+        let data = self
+            .call(json!({
+                "cmd": "subscription_set",
+                "input": input,
+                "hwid": hwid,
+                "profile": profile,
+                "user_agent": user_agent,
+            }))
+            .await?;
+        Ok(preview_from_value(&data))
+    }
+
+    async fn clear_subscription(&self) -> Result<()> {
+        self.call(json!({ "cmd": "subscription_clear" })).await?;
+        Ok(())
     }
 
     async fn routing(&self) -> Result<RoutingSettings> {
@@ -668,6 +746,15 @@ impl DaemonClient for UnixSocketDaemonClient {
         Ok(AppSettings {
             subscription_url_masked: string_opt(&data, "subscription_url_masked")
                 .unwrap_or_default(),
+            subscription_url_set: data
+                .get("subscription_url_set")
+                .and_then(Value::as_bool)
+                .unwrap_or(false),
+            hwid: string_opt(&data, "hwid").unwrap_or_default(),
+            subscription_profile: string_opt(&data, "subscription_profile")
+                .unwrap_or_else(|| "incy".to_string()),
+            subscription_user_agent: string_opt(&data, "subscription_user_agent")
+                .unwrap_or_default(),
             refresh_hours: data
                 .get("refresh_hours")
                 .and_then(Value::as_u64)
@@ -676,6 +763,18 @@ impl DaemonClient for UnixSocketDaemonClient {
             proxy_dns: string_opt(&data, "proxy_dns").unwrap_or_default(),
             ipv6_blocked: data
                 .get("ipv6_blocked")
+                .and_then(Value::as_bool)
+                .unwrap_or(true),
+            geodata_auto_update: data
+                .get("geodata_auto_update")
+                .and_then(Value::as_bool)
+                .unwrap_or(true),
+            geodata_update_hours: data
+                .get("geodata_update_hours")
+                .and_then(Value::as_u64)
+                .unwrap_or(168) as u32,
+            nft_available: data
+                .get("nft_available")
                 .and_then(Value::as_bool)
                 .unwrap_or(true),
             fail_open: data
@@ -695,10 +794,15 @@ impl DaemonClient for UnixSocketDaemonClient {
     async fn save_settings(&self, settings: AppSettings) -> Result<()> {
         self.call(json!({
             "cmd": "settings_set",
+            "hwid": settings.hwid,
+            "subscription_profile": settings.subscription_profile,
+            "subscription_user_agent": settings.subscription_user_agent,
             "refresh_hours": settings.refresh_hours,
             "direct_dns": split_dns(&settings.direct_dns),
             "proxy_dns": split_dns(&settings.proxy_dns),
             "ipv6_block": settings.ipv6_blocked,
+            "geodata_auto_update": settings.geodata_auto_update,
+            "geodata_update_hours": settings.geodata_update_hours,
         })).await?;
         Ok(())
     }
@@ -711,6 +815,67 @@ impl DaemonClient for UnixSocketDaemonClient {
     async fn disconnect(&self) -> Result<()> {
         self.call(json!({ "cmd": "set_mode", "mode": "direct" })).await?;
         Ok(())
+    }
+
+    async fn reload_core(&self) -> Result<()> {
+        self.call(json!({ "cmd": "reload" })).await?;
+        Ok(())
+    }
+
+    async fn update_geodata(&self) -> Result<()> {
+        self.call(json!({ "cmd": "geodata_update" })).await?;
+        Ok(())
+    }
+
+    async fn export_rules(&self) -> Result<String> {
+        let data = self.call(json!({ "cmd": "export_rules" })).await?;
+        serde_json::to_string_pretty(&data)
+            .map_err(|e| ClientError::protocol(e.to_string()))
+    }
+
+    async fn import_rules(&self, json_str: &str) -> Result<()> {
+        let value: Value = serde_json::from_str(json_str)
+            .map_err(|e| ClientError::protocol(format!("некорректный JSON: {e}")))?;
+        let apps = value.get("apps").cloned().unwrap_or_else(|| json!([]));
+        let domains = value.get("domains").cloned().unwrap_or_else(|| json!([]));
+        self.call(json!({
+            "cmd": "import_rules",
+            "apps": apps,
+            "domains": domains,
+        }))
+        .await?;
+        Ok(())
+    }
+
+    async fn diagnostics(&self) -> Result<String> {
+        let data = self.call(json!({ "cmd": "diagnostics" })).await?;
+        serde_json::to_string_pretty(&data)
+            .map_err(|e| ClientError::protocol(e.to_string()))
+    }
+}
+
+fn preview_from_value(value: &Value) -> SubscriptionPreview {
+    SubscriptionPreview {
+        is_url: value.get("is_url").and_then(Value::as_bool).unwrap_or(false),
+        url_masked: value
+            .get("url_masked")
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .to_string(),
+        server_count: value
+            .get("server_count")
+            .and_then(Value::as_u64)
+            .unwrap_or(0) as usize,
+        protocols: string_array(value, "protocols"),
+        used_bytes: value
+            .get("used_bytes")
+            .and_then(Value::as_u64)
+            .unwrap_or(0),
+        total_bytes: value
+            .get("total_bytes")
+            .and_then(Value::as_u64)
+            .unwrap_or(0),
+        expire_at: value.get("expire_at").and_then(Value::as_i64),
     }
 }
 

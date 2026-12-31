@@ -48,6 +48,7 @@ pub async fn run(
     store: Arc<Mutex<SqliteStore>>,
     notices: Arc<Mutex<NoticeStore>>,
     last_error: Arc<Mutex<Option<String>>>,
+    enabled: watch::Receiver<bool>,
     mut shutdown: watch::Receiver<bool>,
 ) {
     if !config.server_failover {
@@ -72,6 +73,10 @@ pub async fn run(
         if *shutdown.borrow() {
             break;
         }
+        if !*enabled.borrow() {
+            state = HealthState::default();
+            continue;
+        }
 
         let api = api.clone();
         let store = store.clone();
@@ -88,10 +93,12 @@ pub async fn run(
                 state = result.state;
                 if let Some(notice) = result.notice {
                     let at = Utc::now().timestamp();
-                    let id = notices
-                        .lock()
-                        .expect("notices")
-                        .push(notice.kind, &notice.title, &notice.body, at);
+                    let id = notices.lock().expect("notices").push(
+                        notice.kind,
+                        &notice.title,
+                        &notice.body,
+                        at,
+                    );
                     info!(id, kind = notice.kind, body = %notice.body, "server notice");
                 }
             }
@@ -253,9 +260,7 @@ fn evaluate(
         notice: Some(NoticeDraft {
             kind: "server_failover_failed",
             title: "VPN Split · нет доступных серверов".into(),
-            body: format!(
-                "Сервер «{from}» не отвечает, живых серверов для переключения нет."
-            ),
+            body: format!("Сервер «{from}» не отвечает, живых серверов для переключения нет."),
         }),
     }
 }

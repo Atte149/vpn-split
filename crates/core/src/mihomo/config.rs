@@ -6,8 +6,8 @@ use serde_yaml::Value;
 use thiserror::Error;
 
 use crate::model::{
-    AppRule, LearnedRule, ModeSettings, Route, RuleKind, RuleSource, RuntimeConfig, Security, Server,
-    Transport,
+    AppRule, LearnedRule, ModeSettings, Route, RuleKind, RuleSource, RuntimeConfig, Security,
+    Server, Transport,
 };
 use crate::rules::{
     app_payload, render_provider, rules_for_source_route, write_provider, APPS_PROVIDER,
@@ -126,7 +126,10 @@ pub struct SnifferConfig {
 #[derive(Debug, Serialize)]
 pub struct SniffProtocol {
     pub ports: Vec<Value>,
-    #[serde(rename = "override-destination", skip_serializing_if = "Option::is_none")]
+    #[serde(
+        rename = "override-destination",
+        skip_serializing_if = "Option::is_none"
+    )]
     pub override_destination: Option<bool>,
 }
 
@@ -552,13 +555,19 @@ pub fn write_all(
     )?;
     write_provider(
         &paths.learned_direct,
-        &rules_for_source_route(learned, RuleSource::Learned, Route::Direct, RuleKind::Domain),
+        &rules_for_source_route(
+            learned,
+            RuleSource::Learned,
+            Route::Direct,
+            RuleKind::Domain,
+        ),
     )?;
     write_provider(
         &paths.learned_proxy,
         &rules_for_source_route(learned, RuleSource::Learned, Route::Proxy, RuleKind::Domain),
     )?;
-    let mut direct_ips = rules_for_source_route(learned, RuleSource::Manual, Route::Direct, RuleKind::Ip);
+    let mut direct_ips =
+        rules_for_source_route(learned, RuleSource::Manual, Route::Direct, RuleKind::Ip);
     direct_ips.extend(rules_for_source_route(
         learned,
         RuleSource::Learned,
@@ -566,7 +575,8 @@ pub fn write_all(
         RuleKind::Ip,
     ));
     write_provider(&paths.learned_direct_ip, &direct_ips)?;
-    let mut proxy_ips = rules_for_source_route(learned, RuleSource::Manual, Route::Proxy, RuleKind::Ip);
+    let mut proxy_ips =
+        rules_for_source_route(learned, RuleSource::Manual, Route::Proxy, RuleKind::Ip);
     proxy_ips.extend(rules_for_source_route(
         learned,
         RuleSource::Learned,
@@ -631,7 +641,13 @@ pub fn server_to_value(server: &Server) -> Value {
             if !server.alpn.is_empty() {
                 insert(
                     "alpn",
-                    Value::Sequence(server.alpn.iter().map(|v| Value::from(v.as_str())).collect()),
+                    Value::Sequence(
+                        server
+                            .alpn
+                            .iter()
+                            .map(|v| Value::from(v.as_str()))
+                            .collect(),
+                    ),
                 );
             }
             if server.security == Security::Reality {
@@ -645,6 +661,9 @@ pub fn server_to_value(server: &Server) -> Value {
                     Value::from(server.reality_short_id.as_deref().unwrap_or("")),
                 );
                 insert("reality-opts", Value::Mapping(reality));
+            }
+            if server.skip_cert_verify {
+                insert("skip-cert-verify", Value::from(true));
             }
             if let Some(xhttp) = &server.xhttp {
                 let mut opts = serde_yaml::Mapping::new();
@@ -676,6 +695,7 @@ pub fn server_to_value(server: &Server) -> Value {
                 }
                 insert("xhttp-opts", Value::Mapping(opts));
             }
+            insert_transport_opts(&mut map, server);
         }
         crate::model::Protocol::Hysteria2 => {
             insert("type", Value::from("hysteria2"));
@@ -689,17 +709,149 @@ pub fn server_to_value(server: &Server) -> Value {
             if !server.alpn.is_empty() {
                 insert(
                     "alpn",
-                    Value::Sequence(server.alpn.iter().map(|v| Value::from(v.as_str())).collect()),
+                    Value::Sequence(
+                        server
+                            .alpn
+                            .iter()
+                            .map(|v| Value::from(v.as_str()))
+                            .collect(),
+                    ),
                 );
             }
+            if server.skip_cert_verify {
+                insert("skip-cert-verify", Value::from(true));
+            }
         }
-        _ => {
-            insert("type", Value::from(server.protocol.to_string()));
+        crate::model::Protocol::Trojan => {
+            insert("type", Value::from("trojan"));
             insert("server", Value::from(server.host.as_str()));
             insert("port", Value::from(server.port as u64));
+            insert("password", Value::from(server.secret.as_str()));
+            insert("udp", Value::from(server.udp));
+            if let Some(sni) = &server.sni {
+                insert("sni", Value::from(sni.as_str()));
+            }
+            if !server.alpn.is_empty() {
+                insert(
+                    "alpn",
+                    Value::Sequence(
+                        server
+                            .alpn
+                            .iter()
+                            .map(|v| Value::from(v.as_str()))
+                            .collect(),
+                    ),
+                );
+            }
+            if let Some(fp) = &server.fingerprint {
+                insert("client-fingerprint", Value::from(fp.as_str()));
+            }
+            if server.skip_cert_verify {
+                insert("skip-cert-verify", Value::from(true));
+            }
+            if server.transport != Transport::Tcp {
+                insert(
+                    "network",
+                    Value::from(match server.transport {
+                        Transport::Ws => "ws",
+                        Transport::Grpc => "grpc",
+                        Transport::HttpUpgrade => "httpupgrade",
+                        Transport::Xhttp => "xhttp",
+                        Transport::Quic => "quic",
+                        Transport::Tcp => "tcp",
+                    }),
+                );
+            }
+            insert_transport_opts(&mut map, server);
+        }
+        crate::model::Protocol::Shadowsocks => {
+            insert("type", Value::from("ss"));
+            insert("server", Value::from(server.host.as_str()));
+            insert("port", Value::from(server.port as u64));
+            insert(
+                "cipher",
+                Value::from(server.cipher.as_deref().unwrap_or("aes-256-gcm")),
+            );
+            insert("password", Value::from(server.secret.as_str()));
+            insert("udp", Value::from(server.udp));
+        }
+        crate::model::Protocol::Vmess => {
+            insert("type", Value::from("vmess"));
+            insert("server", Value::from(server.host.as_str()));
+            insert("port", Value::from(server.port as u64));
+            insert("uuid", Value::from(server.secret.as_str()));
+            insert("alterId", Value::from(server.alter_id.unwrap_or(0) as u64));
+            insert(
+                "cipher",
+                Value::from(server.cipher.as_deref().unwrap_or("auto")),
+            );
+            insert("udp", Value::from(server.udp));
+            insert("tls", Value::from(server.security != Security::None));
+            if let Some(sni) = &server.sni {
+                insert("servername", Value::from(sni.as_str()));
+            }
+            if !server.alpn.is_empty() {
+                insert(
+                    "alpn",
+                    Value::Sequence(
+                        server
+                            .alpn
+                            .iter()
+                            .map(|v| Value::from(v.as_str()))
+                            .collect(),
+                    ),
+                );
+            }
+            if let Some(fp) = &server.fingerprint {
+                insert("client-fingerprint", Value::from(fp.as_str()));
+            }
+            if server.skip_cert_verify {
+                insert("skip-cert-verify", Value::from(true));
+            }
+            if server.transport != Transport::Tcp {
+                insert(
+                    "network",
+                    Value::from(match server.transport {
+                        Transport::Ws => "ws",
+                        Transport::Grpc => "grpc",
+                        Transport::HttpUpgrade => "httpupgrade",
+                        Transport::Xhttp => "xhttp",
+                        Transport::Quic => "quic",
+                        Transport::Tcp => "tcp",
+                    }),
+                );
+            }
+            insert_transport_opts(&mut map, server);
         }
     }
     Value::Mapping(map)
+}
+
+fn insert_transport_opts(map: &mut serde_yaml::Mapping, server: &Server) {
+    match server.transport {
+        Transport::Ws | Transport::HttpUpgrade => {
+            let mut opts = serde_yaml::Mapping::new();
+            if let Some(path) = &server.ws_path {
+                opts.insert(Value::from("path"), Value::from(path.as_str()));
+            }
+            if let Some(host) = &server.ws_host {
+                let mut headers = serde_yaml::Mapping::new();
+                headers.insert(Value::from("Host"), Value::from(host.as_str()));
+                opts.insert(Value::from("headers"), Value::Mapping(headers));
+            }
+            if !opts.is_empty() {
+                map.insert(Value::from("ws-opts"), Value::Mapping(opts));
+            }
+        }
+        Transport::Grpc => {
+            if let Some(svc) = &server.grpc_service {
+                let mut opts = serde_yaml::Mapping::new();
+                opts.insert(Value::from("grpc-service-name"), Value::from(svc.as_str()));
+                map.insert(Value::from("grpc-opts"), Value::Mapping(opts));
+            }
+        }
+        _ => {}
+    }
 }
 
 fn value_to_yaml(value: &serde_json::Value) -> Value {
@@ -782,7 +934,45 @@ mod tests {
             xhttp: None,
             udp: true,
             fragment: None,
+            cipher: None,
+            alter_id: None,
+            ws_path: None,
+            ws_host: None,
+            grpc_service: None,
+            skip_cert_verify: false,
         }
+    }
+
+    #[test]
+    fn serializes_trojan_ss_and_vmess() {
+        let mut s = server();
+        s.protocol = Protocol::Trojan;
+        s.transport = Transport::Ws;
+        s.ws_path = Some("/ws".into());
+        s.ws_host = Some("cdn.example.com".into());
+        s.skip_cert_verify = true;
+        let v = server_to_value(&s);
+        assert_eq!(v["type"].as_str(), Some("trojan"));
+        assert_eq!(v["skip-cert-verify"].as_bool(), Some(true));
+        assert_eq!(v["ws-opts"]["path"].as_str(), Some("/ws"));
+
+        let mut ss = server();
+        ss.protocol = Protocol::Shadowsocks;
+        ss.cipher = Some("chacha20-ietf-poly1305".into());
+        let v = server_to_value(&ss);
+        assert_eq!(v["type"].as_str(), Some("ss"));
+        assert_eq!(v["cipher"].as_str(), Some("chacha20-ietf-poly1305"));
+
+        let mut vm = server();
+        vm.protocol = Protocol::Vmess;
+        vm.cipher = Some("auto".into());
+        vm.alter_id = Some(0);
+        vm.transport = Transport::Grpc;
+        vm.grpc_service = Some("svc".into());
+        let v = server_to_value(&vm);
+        assert_eq!(v["type"].as_str(), Some("vmess"));
+        assert_eq!(v["alterId"].as_u64(), Some(0));
+        assert_eq!(v["grpc-opts"]["grpc-service-name"].as_str(), Some("svc"));
     }
 
     fn learned() -> Vec<LearnedRule> {
@@ -856,13 +1046,23 @@ mod tests {
         assert_eq!(config.rules[0], "DOMAIN-SUFFIX,deepseek.com,DIRECT");
         assert_eq!(config.rules[1], "DOMAIN-SUFFIX,deepseek.ai,DIRECT");
         assert_eq!(config.rules[2], "IP-CIDR,127.0.0.0/8,DIRECT,no-resolve");
-        assert!(config.rules.iter().any(|r| r == "RULE-SET,manual-proxy,proxy"));
+        assert!(config
+            .rules
+            .iter()
+            .any(|r| r == "RULE-SET,manual-proxy,proxy"));
         let subrule = config
             .rules
             .iter()
             .position(|r| r.starts_with("SUB-RULE,(RULE-SET,apps)"))
             .unwrap();
-        assert!(config.rules.iter().position(|r| r == "RULE-SET,manual-proxy,proxy").unwrap() < subrule);
+        assert!(
+            config
+                .rules
+                .iter()
+                .position(|r| r == "RULE-SET,manual-proxy,proxy")
+                .unwrap()
+                < subrule
+        );
         assert!(!config.sub_rules["vpn-apps"]
             .iter()
             .any(|r| r.contains("manual-proxy") || r.contains("learned-proxy")));
@@ -900,7 +1100,10 @@ mod tests {
             ..ModeSettings::default()
         };
         let config = build_config(&[server()], &[], &[], &mode, &RuntimeConfig::default()).unwrap();
-        assert!(config.rules.iter().any(|r| r == "SUB-RULE,(RULE-SET,apps),apps-direct"));
+        assert!(config
+            .rules
+            .iter()
+            .any(|r| r == "SUB-RULE,(RULE-SET,apps),apps-direct"));
         assert_eq!(config.sub_rules["apps-direct"], vec!["MATCH,DIRECT"]);
     }
 

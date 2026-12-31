@@ -20,6 +20,7 @@ use crate::model::DEFAULT_SOCKET;
 pub enum TrayAction {
     Open,
     Toggle,
+    Reload,
     SelectServer { id: String, name: String },
     Notify { title: String, body: String },
     Quit,
@@ -269,6 +270,16 @@ impl Tray for VpnTray {
                 icon_name: "network-server-symbolic".into(),
                 submenu: server_menu,
                 ..SubMenu::default()
+            }
+            .into(),
+        );
+        menu.push(
+            StandardItem {
+                label: "Перезагрузить ядро".into(),
+                icon_name: "view-refresh-symbolic".into(),
+                enabled: snapshot.service_active,
+                activate: Box::new(|tray: &mut Self| tray.send(TrayAction::Reload)),
+                ..StandardItem::default()
             }
             .into(),
         );

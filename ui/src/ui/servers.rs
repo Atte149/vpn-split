@@ -1,8 +1,4 @@
-//! Servers screen: subscription quota and the servers it currently exposes.
-//!
-//! Selection is read-only on purpose: the daemon has no select_server command
-//! yet, so the UI does not pretend to switch servers. Refreshing the
-//! subscription is real: it maps to subscription_refresh.
+//! Servers screen: subscription quota, editing, ping-all, search and server list.
 
 use std::cell::{Cell, RefCell};
 use std::rc::Rc;
@@ -12,6 +8,14 @@ use adw::prelude::*;
 use crate::model::{format_bytes, format_epoch_date, ServerEntry, SubscriptionInfo};
 use crate::ui::widgets::{self, PageShell};
 use crate::ui::{Ctx, Page};
+
+fn protocol_badge_label(proto: &str) -> String {
+    match proto.to_ascii_lowercase().as_str() {
+        "hysteria2" => "HY2".to_string(),
+        "shadowsocks" | "ss" => "SS".to_string(),
+        other => other.to_ascii_uppercase(),
+    }
+}
 
 fn server_row(server: &ServerEntry, ctx: &Ctx, reload: &Rc<dyn Fn()>) -> adw::ActionRow {
     let row = adw::ActionRow::builder()
@@ -27,6 +31,12 @@ fn server_row(server: &ServerEntry, ctx: &Ctx, reload: &Rc<dyn Fn()>) -> adw::Ac
     });
     row.add_prefix(&icon);
 
+    if !server.protocol.is_empty() && server.protocol != "unknown" {
+        row.add_suffix(&widgets::pill(
+            &protocol_badge_label(&server.protocol),
+            "pill-neutral",
+        ));
+    }
     if server.selected {
         row.add_suffix(&widgets::pill("Выбран", "pill-good"));
     }
@@ -81,21 +91,59 @@ fn server_row(server: &ServerEntry, ctx: &Ctx, reload: &Rc<dyn Fn()>) -> adw::Ac
     row
 }
 
+fn render_servers(
+    servers_group: &adw::PreferencesGroup,
+    servers: &[ServerEntry],
+    query: &str,
+    ctx: &Ctx,
+    reload_slot: &Rc<RefCell<Option<Rc<dyn Fn()>>>>,
+) {
+    widgets::clear_group(servers_group);
+    let q = query.trim().to_ascii_lowercase();
+    let filtered: Vec<&ServerEntry> = servers
+        .iter()
+        .filter(|s| {
+            q.is_empty()
+                || s.display_name.to_ascii_lowercase().contains(&q)
+                || s.protocol.to_ascii_lowercase().contains(&q)
+                || s.host.to_ascii_lowercase().contains(&q)
+        })
+        .collect();
+
+    if filtered.is_empty() {
+        servers_group.add(&widgets::empty_row(if servers.is_empty() {
+            "В подписке нет серверов."
+        } else {
+            "Ничего не найдено по фильтру."
+        }));
+    } else {
+        for server in filtered {
+            let reload = widgets::reload_handle(reload_slot);
+            servers_group.add(&server_row(server, ctx, &reload));
+        }
+    }
+}
+
 pub fn build(ctx: Ctx) -> Page {
     let shell = PageShell::new(
         "network-server-symbolic",
         "Серверов нет",
-        "Обновите подписку, чтобы загрузить список серверов.",
+        "Добавьте или обновите подписку, чтобы загрузить список серверов.",
     );
     let reload_slot: Rc<RefCell<Option<Rc<dyn Fn()>>>> = Rc::new(RefCell::new(None));
+    let cached_servers: Rc<RefCell<Vec<ServerEntry>>> = Rc::new(RefCell::new(Vec::new()));
 
     // Subscription overview -------------------------------------------------
     let subscription_group = widgets::group(
         "Подписка",
         "Счётчики берутся из заголовка subscription-userinfo.",
     );
+    let sub_buttons = gtk::Box::new(gtk::Orientation::Horizontal, 6);
+    let ping_button = widgets::text_button("Пинг всех");
     let refresh_button = widgets::text_button("Обновить");
-    subscription_group.set_header_suffix(Some(&refresh_button));
+    sub_buttons.append(&ping_button);
+    sub_buttons.append(&refresh_button);
+    subscription_group.set_header_suffix(Some(&sub_buttons));
 
     let (servers_row, servers_value) = widgets::value_row("Серверы");
     let (used_row, used_value) = widgets::value_row("Использовано");
@@ -114,9 +162,19 @@ pub fn build(ctx: Ctx) -> Page {
     let (updated_row, updated_value) = widgets::value_row("Обновлено");
     let (url_row, url_value) = widgets::value_row("Адрес");
     url_value.set_ellipsize(gtk::pango::EllipsizeMode::Middle);
-    url_value.set_tooltip_text(Some(
-        "Адрес подписки скрыт демоном; токен не передаётся интерфейсу.",
-    ));
+
+    // Inline editor to change subscription URL/key directly from Servers
+    let edit_expander = adw::ExpanderRow::builder()
+        .title("Изменить подписку")
+        .subtitle("Вставить новую ссылку, ключ или Clash YAML")
+        .build();
+    let edit_input = adw::EntryRow::builder()
+        .title("Ссылка на подписку или ключ")
+        .build();
+    let edit_apply_row = adw::ButtonRow::new();
+    edit_apply_row.set_title("Применить подписку");
+    edit_expander.add_row(&edit_input);
+    edit_expander.add_row(&edit_apply_row);
 
     subscription_group.add(&servers_row);
     subscription_group.add(&used_row);
@@ -124,7 +182,41 @@ pub fn build(ctx: Ctx) -> Page {
     subscription_group.add(&expires_row);
     subscription_group.add(&updated_row);
     subscription_group.add(&url_row);
+    subscription_group.add(&edit_expander);
     shell.content.add(&subscription_group);
+
+    {
+        let ctx = ctx.clone();
+        let edit_input = edit_input.clone();
+        let reload_slot = reload_slot.clone();
+        edit_apply_row.connect_activated(move |btn| {
+            let input = edit_input.text().trim().to_string();
+            if input.is_empty() {
+                ctx.notify("Введите ссылку на подписку или ключ");
+                return;
+            }
+            btn.set_sensitive(false);
+            let btn = btn.clone();
+            let ctx = ctx.clone();
+            let reload = widgets::reload_handle(&reload_slot);
+            let edit_input = edit_input.clone();
+            gtk::glib::MainContext::default().spawn_local(async move {
+                let res = ctx.client.set_subscription(&input, None, None, None).await;
+                btn.set_sensitive(true);
+                match res {
+                    Ok(preview) => {
+                        edit_input.set_text("");
+                        ctx.notify(format!(
+                            "Подписка применена: {} серверов",
+                            preview.server_count
+                        ));
+                        reload();
+                    }
+                    Err(err) => ctx.notify(format!("Ошибка: {}", err.message)),
+                }
+            });
+        });
+    }
 
     // Selection mode -------------------------------------------------------
     let selection_group = widgets::group(
@@ -139,12 +231,35 @@ pub fn build(ctx: Ctx) -> Page {
     selection_group.add(&selection);
     shell.content.add(&selection_group);
 
+    // Search filter --------------------------------------------------------
+    let search = gtk::SearchEntry::new();
+    search.set_placeholder_text(Some("Поиск по названию, протоколу или хосту…"));
+    let search_group = adw::PreferencesGroup::new();
+    search_group.add(&search);
+    shell.content.add(&search_group);
+
     // Server list -----------------------------------------------------------
     let servers_group = widgets::group(
         "Доступные серверы",
-        "Сортировка по задержке. Недоступные записи — заглушки в подписке.",
+        "Сортировка по задержке.",
     );
     shell.content.add(&servers_group);
+
+    {
+        let cached = cached_servers.clone();
+        let servers_group = servers_group.clone();
+        let ctx = ctx.clone();
+        let reload_slot = reload_slot.clone();
+        search.connect_search_changed(move |entry| {
+            render_servers(
+                &servers_group,
+                &cached.borrow(),
+                &entry.text(),
+                &ctx,
+                &reload_slot,
+            );
+        });
+    }
 
     let selection_suppressed = Rc::new(Cell::new(false));
     {
@@ -179,6 +294,30 @@ pub fn build(ctx: Ctx) -> Page {
                         ctx.notify(format!("Не удалось: {error}"));
                         reload();
                     }
+                }
+            });
+        });
+    }
+
+    // Ping all --------------------------------------------------------------
+    {
+        let ctx = ctx.clone();
+        let reload_slot = reload_slot.clone();
+        ping_button.connect_clicked(move |button| {
+            button.set_sensitive(false);
+            let client = ctx.client.clone();
+            let ctx = ctx.clone();
+            let button = button.clone();
+            let reload = widgets::reload_handle(&reload_slot);
+            gtk::glib::MainContext::default().spawn_local(async move {
+                let res = client.ping_all_servers().await;
+                button.set_sensitive(true);
+                match res {
+                    Ok(()) => {
+                        ctx.notify("Проверка задержки завершена");
+                        reload();
+                    }
+                    Err(error) => ctx.notify(format!("Не удалось: {error}")),
                 }
             });
         });
@@ -223,6 +362,8 @@ pub fn build(ctx: Ctx) -> Page {
     let reload: Rc<dyn Fn()> = {
         let ctx = ctx.clone();
         let shell = shell.clone();
+        let cached_servers = cached_servers.clone();
+        let search = search.clone();
         let servers_group = servers_group.clone();
         let servers_value = servers_value.clone();
         let used_value = used_value.clone();
@@ -241,6 +382,8 @@ pub fn build(ctx: Ctx) -> Page {
             let reload_slot = reload_slot.clone();
             let client = ctx.client.clone();
             let shell = shell.clone();
+            let cached_servers = cached_servers.clone();
+            let search = search.clone();
             let servers_group = servers_group.clone();
             let servers_value = servers_value.clone();
             let used_value = used_value.clone();
@@ -280,19 +423,14 @@ pub fn build(ctx: Ctx) -> Page {
                             &updated_value,
                             &url_value,
                         );
-
-                        widgets::clear_group(&servers_group);
-                        if servers.is_empty() {
-                            servers_group.add(&widgets::empty_row(
-                                "В подписке не оказалось серверов.",
-                            ));
-                        } else {
-                            for server in &servers {
-                                let reload = widgets::reload_handle(&reload_slot);
-                                servers_group.add(&server_row(server, &ctx, &reload));
-                            }
-                        }
-
+                        *cached_servers.borrow_mut() = servers;
+                        render_servers(
+                            &servers_group,
+                            &cached_servers.borrow(),
+                            &search.text(),
+                            &ctx,
+                            &reload_slot,
+                        );
                         shell.clear_error();
                         shell.ready();
                     }
@@ -354,7 +492,7 @@ fn fill_subscription(
             .unwrap_or_else(|| "никогда".to_string()),
     );
     url_value.set_text(if info.url_masked.is_empty() {
-        "не настроен"
+        "локальный профиль / не настроен"
     } else {
         &info.url_masked
     });

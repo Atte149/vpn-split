@@ -177,6 +177,7 @@ pub fn format_report(snap: &AntigravitySnapshot, vpn: Option<&Status>) -> String
     out.push_str("VPN Split — отчёт Antigravity Unlocker\n");
     if let Some(st) = vpn {
         let conn = match st.connection {
+            ConnectionState::Unconfigured => "не настроен",
             ConnectionState::Connected => "подключён",
             ConnectionState::Connecting => "подключение",
             ConnectionState::Reconnecting => "переподключение",

@@ -10,12 +10,15 @@ use tracing::{info, warn};
 
 use vpnsplit_core::apps::AppMatcher;
 use vpnsplit_core::learning::{LearningPolicy, SqliteStore};
-use vpnsplit_core::mihomo::{MihomoApi, MihomoPaths};
-use vpnsplit_core::model::{AppRule, LearnedRule, Route, RuleSource};
+use vpnsplit_core::mihomo::{build_config, validate, write_all, MihomoApi, MihomoPaths};
+use vpnsplit_core::model::{AppRule, LearnedRule, Route, RuleSource, SubscriptionProfile};
 use vpnsplit_core::paths::DaemonPaths;
+use vpnsplit_core::subscription::{self, SubscriptionHeaders, SubscriptionInput};
 
 use crate::config::DaemonConfig;
+use crate::guard;
 use crate::notices::NoticeStore;
+use crate::routing;
 use crate::subscription_info;
 
 use crate::learning::refresh_providers;
@@ -28,7 +31,12 @@ pub struct ControlState {
     pub paths: MihomoPaths,
     pub socket: std::path::PathBuf,
     pub shutdown: watch::Sender<bool>,
+    pub supervisor_enabled: watch::Sender<bool>,
+    pub supervisor_restart: watch::Sender<u64>,
     pub refresh: Arc<Notify>,
+    pub geodata_refresh: Arc<Notify>,
+    pub ipv6_guard: Arc<Mutex<Option<guard::Ipv6Guard>>>,
+    pub routing_guard: Arc<Mutex<Option<routing::RoutingGuard>>>,
     pub config_path: PathBuf,
     pub daemon_paths: DaemonPaths,
     pub started_at: i64,
@@ -42,8 +50,14 @@ pub struct ControlState {
 enum Command {
     Status,
     UiStatus,
-    Why { key: String },
-    AppsUpdate { id: String, enabled: bool },
+    Reload,
+    Why {
+        key: String,
+    },
+    AppsUpdate {
+        id: String,
+        enabled: bool,
+    },
     ProcessesList,
     RoutingGet,
     RoutingSet {
@@ -57,13 +71,47 @@ enum Command {
     SettingsGet,
     SettingsSet {
         subscription_url: Option<String>,
+        hwid: Option<String>,
+        subscription_profile: Option<String>,
+        subscription_user_agent: Option<String>,
         refresh_hours: Option<u64>,
         direct_dns: Option<Vec<String>>,
         proxy_dns: Option<Vec<String>>,
         ipv6_block: Option<bool>,
+        geodata_auto_update: Option<bool>,
+        geodata_update_hours: Option<u64>,
     },
     SubscriptionInfo,
-    LogsTail { lines: Option<usize> },
+    SubscriptionValidate {
+        input: String,
+        #[serde(default)]
+        hwid: Option<String>,
+        #[serde(default)]
+        profile: Option<String>,
+        #[serde(default)]
+        user_agent: Option<String>,
+    },
+    SubscriptionSet {
+        input: String,
+        #[serde(default)]
+        hwid: Option<String>,
+        #[serde(default)]
+        profile: Option<String>,
+        #[serde(default)]
+        user_agent: Option<String>,
+    },
+    SubscriptionClear,
+    ServersPingAll,
+    GeodataUpdate,
+    ExportRules,
+    ImportRules {
+        apps: Vec<AppRule>,
+        domains: Vec<LearnedRule>,
+    },
+    Diagnostics,
+    LogsTail {
+        lines: Option<usize>,
+    },
     Notifications {
         #[serde(default)]
         after: Option<u64>,
@@ -77,7 +125,9 @@ enum Command {
         #[serde(default)]
         process_path_regex: Vec<String>,
     },
-    AppsDelete { id: String },
+    AppsDelete {
+        id: String,
+    },
     DomainsList,
     DomainsAdd {
         key: String,
@@ -91,9 +141,13 @@ enum Command {
         #[serde(default)]
         pinned: Option<bool>,
     },
-    DomainsDelete { key: String },
+    DomainsDelete {
+        key: String,
+    },
     LearnedList,
-    LearnedReset { key: String },
+    LearnedReset {
+        key: String,
+    },
     LearnedResetAll,
     LearnedHistory {
         #[serde(default)]
@@ -102,13 +156,23 @@ enum Command {
         limit: Option<usize>,
     },
     ServersList,
-    ServerSelect { group: String, name: String },
+    ServerSelect {
+        group: String,
+        name: String,
+    },
     RefreshSubscription,
-    SetMode { mode: String },
+    SetMode {
+        mode: String,
+    },
     Connect,
     Disconnect,
-    Pin { key: String, route: String },
-    Unpin { key: String },
+    Pin {
+        key: String,
+        route: String,
+    },
+    Unpin {
+        key: String,
+    },
     Stop,
     AntigravityCleanupHosts,
 }
@@ -154,7 +218,7 @@ pub async fn run(state: ControlState) -> anyhow::Result<()> {
             std::fs::create_dir_all(parent)?;
         }
         let listener = UnixListener::bind(&socket)?;
-        allow_wheel(&socket);
+        configure_socket_permissions(&socket);
         info!(path = %socket.display(), "control socket listening");
         listener
     };
@@ -193,10 +257,10 @@ fn systemd_listener() -> anyhow::Result<Option<UnixListener>> {
     Ok(None)
 }
 
-/// Allow the local `wheel` group (the desktop user) to use the control
-/// socket. The service still runs as root; this is the UI/CLI IPC path.
+/// Allow the desktop user's group to use the control socket. Prefers the
+/// distro-independent `vpnsplit` group, falling back to `wheel` or `sudo`.
 #[cfg(unix)]
-fn allow_wheel(socket: &std::path::Path) {
+fn configure_socket_permissions(socket: &std::path::Path) {
     use std::ffi::CString;
     use std::os::unix::ffi::OsStrExt;
     use std::os::unix::fs::PermissionsExt;
@@ -205,17 +269,24 @@ fn allow_wheel(socket: &std::path::Path) {
     let Ok(path) = CString::new(socket.as_os_str().as_bytes()) else {
         return;
     };
-    let Ok(name) = CString::new("wheel") else {
-        return;
-    };
-    let gid = unsafe {
-        let group = libc::getgrnam(name.as_ptr());
-        if group.is_null() {
-            0
-        } else {
-            (*group).gr_gid
+    let mut gid = 0;
+    for group_name in ["vpnsplit", "wheel", "sudo"] {
+        let Ok(name) = CString::new(group_name) else {
+            continue;
+        };
+        let found = unsafe {
+            let group = libc::getgrnam(name.as_ptr());
+            if group.is_null() {
+                None
+            } else {
+                Some((*group).gr_gid)
+            }
+        };
+        if let Some(g) = found {
+            gid = g;
+            break;
         }
-    };
+    }
     unsafe {
         libc::chown(path.as_ptr(), 0, gid);
     }
@@ -227,7 +298,12 @@ async fn handle(stream: UnixStream, state: ControlState) -> anyhow::Result<()> {
     let mut lines = BufReader::new(read).lines();
     while let Some(line) = lines.next_line().await? {
         let response = match serde_json::from_str::<Command>(&line) {
-            Ok(command) => dispatch(command, &state, peer_uid),
+            Ok(command) => {
+                let state = state.clone();
+                tokio::task::spawn_blocking(move || dispatch(command, &state, peer_uid))
+                    .await
+                    .unwrap_or_else(|err| Response::err(format!("internal error: {err}")))
+            }
             Err(err) => Response::err(format!("invalid command: {err}")),
         };
         let mut payload = serde_json::to_vec(&response)?;
@@ -240,6 +316,7 @@ async fn handle(stream: UnixStream, state: ControlState) -> anyhow::Result<()> {
 fn dispatch(command: Command, state: &ControlState, peer_uid: u32) -> Response {
     match command {
         Command::UiStatus => ui_status(state),
+        Command::Reload => reload_cmd(state),
         Command::AppsUpdate { id, enabled } => apps_update(state, &id, enabled),
         Command::ProcessesList => processes_list(state, peer_uid),
         Command::RoutingGet => routing_get(state),
@@ -262,26 +339,65 @@ fn dispatch(command: Command, state: &ControlState, peer_uid: u32) -> Response {
         Command::SettingsGet => settings_get(state),
         Command::SettingsSet {
             subscription_url,
+            hwid,
+            subscription_profile,
+            subscription_user_agent,
             refresh_hours,
             direct_dns,
             proxy_dns,
             ipv6_block,
+            geodata_auto_update,
+            geodata_update_hours,
         } => settings_set(
             state,
             subscription_url,
+            hwid,
+            subscription_profile,
+            subscription_user_agent,
             refresh_hours,
             direct_dns,
             proxy_dns,
             ipv6_block,
+            geodata_auto_update,
+            geodata_update_hours,
         ),
         Command::SubscriptionInfo => subscription_info_cmd(state),
+        Command::SubscriptionValidate {
+            input,
+            hwid,
+            profile,
+            user_agent,
+        } => subscription_validate_cmd(
+            state,
+            &input,
+            hwid.as_deref(),
+            profile.as_deref(),
+            user_agent.as_deref(),
+        ),
+        Command::SubscriptionSet {
+            input,
+            hwid,
+            profile,
+            user_agent,
+        } => subscription_set_cmd(
+            state,
+            &input,
+            hwid.as_deref(),
+            profile.as_deref(),
+            user_agent.as_deref(),
+        ),
+        Command::SubscriptionClear => subscription_clear_cmd(state),
+        Command::ServersPingAll => servers_ping_all_cmd(state),
+        Command::GeodataUpdate => {
+            state.geodata_refresh.notify_one();
+            Response::ok(json!({ "accepted": true }))
+        }
+        Command::ExportRules => export_rules_cmd(state),
+        Command::ImportRules { apps, domains } => import_rules_cmd(state, apps, domains),
+        Command::Diagnostics => diagnostics_cmd(state),
         Command::LogsTail { lines } => logs_tail(state, lines.unwrap_or(200)),
         Command::Notifications { after } => {
-            let (last_id, notices) = state
-                .notices
-                .lock()
-                .expect("notices")
-                .since(after);
+            let (last_id, notices) = state.notices.lock().expect("notices").since(after);
             Response::ok(json!({ "last_id": last_id, "notices": notices }))
         }
         Command::Status => match state.api.configs() {
@@ -344,6 +460,7 @@ fn dispatch(command: Command, state: &ControlState, peer_uid: u32) -> Response {
                     if let Err(err) = refresh_apps(state) {
                         return Response::err(format!("app saved, provider refresh failed: {err}"));
                     }
+                    let _ = state.api.close_all_connections();
                     Response::ok(json!({ "app": app }))
                 }
                 Err(err) => Response::err(err.to_string()),
@@ -357,23 +474,24 @@ fn dispatch(command: Command, state: &ControlState, peer_uid: u32) -> Response {
             match result {
                 Ok(()) => {
                     let _ = refresh_apps(state);
+                    let _ = state.api.close_all_connections();
                     Response::ok(json!({ "deleted": id }))
                 }
                 Err(err) => Response::err(err.to_string()),
             }
         }
-        Command::DomainsList => {
-            match state.store.lock().expect("store").list_destinations() {
-                Ok(rules) => Response::ok(json!({ "domains": rules })),
-                Err(err) => Response::err(err.to_string()),
-            }
-        }
+        Command::DomainsList => match state.store.lock().expect("store").list_destinations() {
+            Ok(rules) => Response::ok(json!({ "domains": rules })),
+            Err(err) => Response::err(err.to_string()),
+        },
         Command::DomainsAdd { key, route, pinned } => {
             upsert_rule(state, &key, &route, pinned.unwrap_or(true))
         }
-        Command::DomainsAddMany { keys, route, pinned } => {
-            add_many(state, &keys, &route, pinned.unwrap_or(true))
-        }
+        Command::DomainsAddMany {
+            keys,
+            route,
+            pinned,
+        } => add_many(state, &keys, &route, pinned.unwrap_or(true)),
         Command::DomainsDelete { key } => delete_rule(state, &key),
         Command::LearnedList => {
             let rules = match state.store.lock().expect("store").list_destinations() {
@@ -444,7 +562,9 @@ fn dispatch(command: Command, state: &ControlState, peer_uid: u32) -> Response {
                 }
             };
             if source != RuleSource::Learned {
-                return Response::err("only learned rules can be reset here; delete a manual pin from Domains");
+                return Response::err(
+                    "only learned rules can be reset here; delete a manual pin from Domains",
+                );
             }
             let result = {
                 let store = state.store.lock().expect("store");
@@ -458,7 +578,9 @@ fn dispatch(command: Command, state: &ControlState, peer_uid: u32) -> Response {
                         refresh_providers(&store, &state.api, &state.paths)
                     };
                     if let Err(err) = refreshed {
-                        return Response::err(format!("reset saved, provider refresh failed: {err}"));
+                        return Response::err(format!(
+                            "reset saved, provider refresh failed: {err}"
+                        ));
                     }
                     Response::ok(json!({ "reset": key }))
                 }
@@ -480,7 +602,9 @@ fn dispatch(command: Command, state: &ControlState, peer_uid: u32) -> Response {
                     .and_then(|p| p.get("proxies"))
                     .and_then(|p| p.as_array())
                     .and_then(|list| {
-                        list.iter().find(|item| item.get("name").and_then(|n| n.as_str()) == Some(&server.id))
+                        list.iter().find(|item| {
+                            item.get("name").and_then(|n| n.as_str()) == Some(&server.id)
+                        })
                     })
                     .cloned()
                     .unwrap_or(Value::Null);
@@ -656,9 +780,7 @@ fn delete_rule(state: &ControlState, key: &str) -> Response {
     let result = {
         let store = state.store.lock().expect("store");
         match store.get_destination(key) {
-            Ok(Some(rule)) if rule.source == RuleSource::Manual => {
-                store.delete_destination(key)
-            }
+            Ok(Some(rule)) if rule.source == RuleSource::Manual => store.delete_destination(key),
             _ => store.set_pinned(key, false),
         }
     };
@@ -744,8 +866,18 @@ fn ui_status(state: &ControlState) -> Response {
         .join(&config.tun_device)
         .exists();
     let api_ok = state.api.version().is_ok();
+    let server_count = state
+        .store
+        .lock()
+        .ok()
+        .and_then(|s| s.list_servers().ok())
+        .map(|list| list.len())
+        .unwrap_or(0);
+    let configured = server_count > 0 && *state.supervisor_enabled.borrow();
     let uptime = now.saturating_sub(state.started_at);
-    let connection = if mode == "direct" {
+    let connection = if !configured {
+        "unconfigured"
+    } else if mode == "direct" {
         "disconnected"
     } else if api_ok && (tun_ok || !config.tun_enable) {
         "connected"
@@ -763,6 +895,8 @@ fn ui_status(state: &ControlState) -> Response {
 
     Response::ok(json!({
         "connection": connection,
+        "configured": configured,
+        "nft_available": guard::nft_available(),
         "mode": mode,
         "preset": preset_label(&config),
         "server": server_name.or(server_id),
@@ -855,6 +989,7 @@ fn apps_update(state: &ControlState, id: &str, enabled: bool) -> Response {
             if let Err(err) = refresh_apps(state) {
                 return Response::err(format!("app updated, provider refresh failed: {err}"));
             }
+            let _ = state.api.close_all_connections();
             Response::ok(json!({ "id": id, "enabled": enabled }))
         }
         Err(err) => Response::err(err.to_string()),
@@ -870,9 +1005,7 @@ fn processes_list(state: &ControlState, peer_uid: u32) -> Response {
     let processes: Vec<Value> = vpnsplit_core::apps::scan_processes()
         .into_iter()
         .filter(|process| peer_uid == 0 || process.uid == peer_uid)
-        .filter(|process| {
-            !process.path.is_empty() && is_gui_process_path(&process.path)
-        })
+        .filter(|process| !process.path.is_empty() && is_gui_process_path(&process.path))
         .map(|process| {
             json!({
                 "pid": process.pid,
@@ -1019,8 +1152,10 @@ fn routing_set(
     if let Err(err) = config.save(&state.config_path) {
         return Response::err(err.to_string());
     }
-    restart_service();
-    Response::ok(json!({ "restarting": true }))
+    match reload_mihomo(state) {
+        Ok(configured) => Response::ok(json!({ "reloaded": true, "configured": configured })),
+        Err(err) => Response::err(err.to_string()),
+    }
 }
 
 fn settings_get(state: &ControlState) -> Response {
@@ -1028,12 +1163,26 @@ fn settings_get(state: &ControlState) -> Response {
         Ok(config) => config,
         Err(err) => return Response::err(err.to_string()),
     };
+    let effective_hwid = if config.hwid.trim().is_empty() {
+        std::fs::read_to_string(state.daemon_paths.device_id())
+            .map(|s| s.trim().to_string())
+            .unwrap_or_default()
+    } else {
+        config.hwid.clone()
+    };
     Response::ok(json!({
         "subscription_url_masked": subscription_info::mask_url(&config.subscription_url),
+        "subscription_url_set": !config.subscription_url.trim().is_empty(),
+        "hwid": effective_hwid,
+        "subscription_profile": config.subscription_profile.as_str(),
+        "subscription_user_agent": config.subscription_user_agent,
         "refresh_hours": config.subscription_refresh_hours,
         "direct_dns": config.direct_dns.join(", "),
         "proxy_dns": config.proxy_dns.join(", "),
         "ipv6_blocked": config.ipv6_block,
+        "geodata_auto_update": config.geodata_auto_update,
+        "geodata_update_hours": config.geodata_update_hours,
+        "nft_available": guard::nft_available(),
         "fail_open": true,
         "api_secret_set": !config.api_secret.is_empty(),
         "core_path": config.mihomo_bin.to_string_lossy(),
@@ -1042,34 +1191,55 @@ fn settings_get(state: &ControlState) -> Response {
     }))
 }
 
+#[allow(clippy::too_many_arguments)]
 fn settings_set(
     state: &ControlState,
     subscription_url: Option<String>,
+    hwid: Option<String>,
+    subscription_profile: Option<String>,
+    subscription_user_agent: Option<String>,
     refresh_hours: Option<u64>,
     direct_dns: Option<Vec<String>>,
     proxy_dns: Option<Vec<String>>,
     ipv6_block: Option<bool>,
+    geodata_auto_update: Option<bool>,
+    geodata_update_hours: Option<u64>,
 ) -> Response {
     let mut config = match DaemonConfig::load(&state.config_path) {
         Ok(config) => config,
         Err(err) => return Response::err(err.to_string()),
     };
     if let Some(url) = subscription_url {
-        if !url.is_empty() {
-            config.subscription_url = url;
+        if !url.trim().is_empty() {
+            config.subscription_url = url.trim().to_string();
         }
+    }
+    if let Some(h) = hwid {
+        config.hwid = h.trim().to_string();
+    }
+    if let Some(profile) = subscription_profile {
+        config.subscription_profile = SubscriptionProfile::from_str_lossy(&profile);
+    }
+    if let Some(ua) = subscription_user_agent {
+        config.subscription_user_agent = ua.trim().to_string();
     }
     if let Some(hours) = refresh_hours {
         config.subscription_refresh_hours = hours.max(1);
     }
     if let Some(dns) = direct_dns {
-        let dns: Vec<String> = dns.into_iter().filter(|item| !item.trim().is_empty()).collect();
+        let dns: Vec<String> = dns
+            .into_iter()
+            .filter(|item| !item.trim().is_empty())
+            .collect();
         if !dns.is_empty() {
             config.direct_dns = dns;
         }
     }
     if let Some(dns) = proxy_dns {
-        let dns: Vec<String> = dns.into_iter().filter(|item| !item.trim().is_empty()).collect();
+        let dns: Vec<String> = dns
+            .into_iter()
+            .filter(|item| !item.trim().is_empty())
+            .collect();
         if !dns.is_empty() {
             config.proxy_dns = dns;
         }
@@ -1077,11 +1247,389 @@ fn settings_set(
     if let Some(value) = ipv6_block {
         config.ipv6_block = value;
     }
+    if let Some(value) = geodata_auto_update {
+        config.geodata_auto_update = value;
+    }
+    if let Some(hours) = geodata_update_hours {
+        config.geodata_update_hours = hours.max(1);
+    }
     if let Err(err) = config.save(&state.config_path) {
         return Response::err(err.to_string());
     }
-    restart_service();
-    Response::ok(json!({ "restarting": true }))
+    match reload_mihomo(state) {
+        Ok(configured) => Response::ok(json!({ "reloaded": true, "configured": configured })),
+        Err(err) => Response::err(err.to_string()),
+    }
+}
+
+fn reload_cmd(state: &ControlState) -> Response {
+    match reload_mihomo(state) {
+        Ok(configured) => {
+            if configured {
+                let _ = state.api.close_all_connections();
+            }
+            Response::ok(json!({ "reloaded": true, "configured": configured }))
+        }
+        Err(err) => Response::err(err.to_string()),
+    }
+}
+
+/// Rebuild mihomo configuration from the current `config.toml`, subscription
+/// cache, and SQLite rules, validate it, apply guards, and hot-restart mihomo
+/// inside the supervisor without stopping `vpnsplitd`.
+fn reload_mihomo(state: &ControlState) -> anyhow::Result<bool> {
+    let config = DaemonConfig::load(&state.config_path)?;
+    let cache_path = state.daemon_paths.subscription_cache();
+    let servers = if cache_path.exists() {
+        let body = std::fs::read_to_string(&cache_path)?;
+        match subscription::parse_body(&body, None) {
+            Ok(sub) => sub.servers,
+            Err(_) => Vec::new(),
+        }
+    } else {
+        Vec::new()
+    };
+
+    if servers.is_empty() {
+        let _ = state.supervisor_enabled.send(false);
+        *state.ipv6_guard.lock().expect("ipv6 guard") = None;
+        *state.routing_guard.lock().expect("routing guard") = None;
+        return Ok(false);
+    }
+
+    let (apps, learned) = {
+        let store = state.store.lock().expect("store");
+        let _ = store.clear_servers();
+        for server in &servers {
+            let _ = store.upsert_server(server);
+        }
+        (store.list_apps()?, store.list_destinations()?)
+    };
+
+    let generated = build_config(&servers, &apps, &learned, &config.mode(), &config.runtime())?;
+    write_all(&state.paths, &generated, &servers, &apps, &learned)?;
+    validate(&config.mihomo_bin, &state.paths).map_err(|e| anyhow::anyhow!("{e}"))?;
+
+    // Sync IPv6 guard state.
+    {
+        let mut slot = state.ipv6_guard.lock().expect("ipv6 guard");
+        if config.ipv6_block {
+            if slot.is_none() {
+                match guard::install_ipv6_block() {
+                    Ok(g) => *slot = Some(g),
+                    Err(err) => warn!(%err, "failed to install IPv6 guard on reload"),
+                }
+            }
+        } else {
+            *slot = None;
+        }
+    }
+
+    // Sync LAN-socket routing guard state.
+    {
+        let mut slot = state.routing_guard.lock().expect("routing guard");
+        if config.tun_enable {
+            if slot.is_none() {
+                match routing::install_rules() {
+                    Ok(g) => *slot = Some(g),
+                    Err(err) => warn!(%err, "failed to install routing rules on reload"),
+                }
+            }
+        } else {
+            *slot = None;
+        }
+    }
+
+    *state.last_error.lock().expect("last_error") = None;
+    let was_enabled = *state.supervisor_enabled.borrow();
+    let _ = state.supervisor_enabled.send(true);
+    if was_enabled {
+        // Bump restart channel so structural changes (TUN, DNS, ports, proxies)
+        // take effect cleanly.
+        let next = state.supervisor_restart.borrow().wrapping_add(1);
+        let _ = state.supervisor_restart.send(next);
+    }
+    Ok(true)
+}
+
+fn resolve_subscription_input(
+    state: &ControlState,
+    input: &str,
+    hwid_override: Option<&str>,
+    profile_override: Option<&str>,
+    ua_override: Option<&str>,
+) -> Result<
+    (
+        bool,
+        String,
+        subscription::Subscription,
+        SubscriptionProfile,
+        String,
+        String,
+    ),
+    String,
+> {
+    let config = DaemonConfig::load(&state.config_path).map_err(|e| e.to_string())?;
+    let profile = profile_override
+        .map(SubscriptionProfile::from_str_lossy)
+        .unwrap_or(config.subscription_profile);
+    let user_agent = ua_override
+        .map(|s| s.trim().to_string())
+        .unwrap_or_else(|| config.subscription_user_agent.clone());
+    let hwid = hwid_override
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .or_else(|| (!config.hwid.trim().is_empty()).then(|| config.hwid.trim().to_string()))
+        .unwrap_or_else(|| {
+            crate::read_or_create_device_id(&state.daemon_paths).unwrap_or_default()
+        });
+
+    let parsed = subscription::parse_input(input).map_err(|e| e.to_string())?;
+    match parsed {
+        SubscriptionInput::Url(url) => {
+            let custom_ua = (!user_agent.trim().is_empty()).then_some(user_agent.as_str());
+            let headers = SubscriptionHeaders::for_profile(profile, hwid.clone(), custom_ua);
+            let sub = subscription::fetch(&url, &headers).map_err(|e| e.to_string())?;
+            Ok((true, url, sub, profile, user_agent, hwid))
+        }
+        SubscriptionInput::Inline(sub) => {
+            Ok((false, String::new(), sub, profile, user_agent, hwid))
+        }
+    }
+}
+
+fn subscription_preview_json(is_url: bool, url: &str, sub: &subscription::Subscription) -> Value {
+    let mut protocols = std::collections::BTreeSet::new();
+    for s in &sub.servers {
+        protocols.insert(s.protocol.to_string());
+    }
+    let used = sub.userinfo.upload.saturating_add(sub.userinfo.download);
+    json!({
+        "is_url": is_url,
+        "url_masked": subscription_info::mask_url(url),
+        "server_count": sub.servers.len(),
+        "protocols": protocols.into_iter().collect::<Vec<_>>(),
+        "used_bytes": used,
+        "total_bytes": sub.userinfo.total,
+        "expire_at": if sub.userinfo.expire == 0 { Value::Null } else { Value::from(sub.userinfo.expire) },
+    })
+}
+
+fn subscription_validate_cmd(
+    state: &ControlState,
+    input: &str,
+    hwid: Option<&str>,
+    profile: Option<&str>,
+    user_agent: Option<&str>,
+) -> Response {
+    match resolve_subscription_input(state, input, hwid, profile, user_agent) {
+        Ok((is_url, url, sub, _, _, _)) => {
+            Response::ok(subscription_preview_json(is_url, &url, &sub))
+        }
+        Err(err) => Response::err(err),
+    }
+}
+
+fn subscription_set_cmd(
+    state: &ControlState,
+    input: &str,
+    hwid: Option<&str>,
+    profile: Option<&str>,
+    user_agent: Option<&str>,
+) -> Response {
+    let (is_url, url, sub, profile, user_agent, effective_hwid) =
+        match resolve_subscription_input(state, input, hwid, profile, user_agent) {
+            Ok(v) => v,
+            Err(err) => return Response::err(err),
+        };
+
+    let mut config = match DaemonConfig::load(&state.config_path) {
+        Ok(c) => c,
+        Err(err) => return Response::err(err.to_string()),
+    };
+    config.subscription_url = if is_url { url.clone() } else { String::new() };
+    config.subscription_profile = profile;
+    config.subscription_user_agent = user_agent;
+    if let Some(h) = hwid {
+        config.hwid = h.trim().to_string();
+    } else if config.hwid.trim().is_empty() && !effective_hwid.is_empty() {
+        let _ = std::fs::write(state.daemon_paths.device_id(), &effective_hwid);
+    }
+    if let Err(err) = config.save(&state.config_path) {
+        return Response::err(err.to_string());
+    }
+    if let Err(err) = std::fs::write(state.daemon_paths.subscription_cache(), &sub.raw_body) {
+        return Response::err(err.to_string());
+    }
+    let _ = subscription_info::write(&state.daemon_paths, &sub, &config.subscription_url);
+
+    if let Err(err) = reload_mihomo(state) {
+        return Response::err(format!("subscription saved, reload failed: {err}"));
+    }
+    if is_url {
+        state.refresh.notify_one();
+    }
+    Response::ok(subscription_preview_json(is_url, &url, &sub))
+}
+
+fn subscription_clear_cmd(state: &ControlState) -> Response {
+    let mut config = match DaemonConfig::load(&state.config_path) {
+        Ok(c) => c,
+        Err(err) => return Response::err(err.to_string()),
+    };
+    config.subscription_url.clear();
+    if let Err(err) = config.save(&state.config_path) {
+        return Response::err(err.to_string());
+    }
+    let _ = std::fs::remove_file(state.daemon_paths.subscription_cache());
+    let _ = std::fs::remove_file(state.daemon_paths.subscription_info());
+    {
+        let store = state.store.lock().expect("store");
+        let _ = store.clear_servers();
+    }
+    let _ = reload_mihomo(state);
+    Response::ok(json!({ "cleared": true }))
+}
+
+fn servers_ping_all_cmd(state: &ControlState) -> Response {
+    if !*state.supervisor_enabled.borrow() {
+        return Response::err("no servers configured");
+    }
+    match state.api.force_health_check("auto") {
+        Ok(delays) => Response::ok(json!({ "delays": delays })),
+        Err(err) => Response::err(err.to_string()),
+    }
+}
+
+fn export_rules_cmd(state: &ControlState) -> Response {
+    let store = state.store.lock().expect("store");
+    let apps = match store.list_apps() {
+        Ok(v) => v,
+        Err(err) => return Response::err(err.to_string()),
+    };
+    let domains = match store.list_destinations() {
+        Ok(v) => v
+            .into_iter()
+            .filter(|r| r.source == RuleSource::Manual || r.pinned)
+            .collect::<Vec<_>>(),
+        Err(err) => return Response::err(err.to_string()),
+    };
+    Response::ok(json!({
+        "version": 1,
+        "apps": apps,
+        "domains": domains,
+    }))
+}
+
+fn import_rules_cmd(
+    state: &ControlState,
+    apps: Vec<AppRule>,
+    domains: Vec<LearnedRule>,
+) -> Response {
+    let (apps_count, domains_count) = {
+        let store = state.store.lock().expect("store");
+        let mut a = 0usize;
+        for app in &apps {
+            if store.upsert_app(app).is_ok() {
+                a += 1;
+            }
+        }
+        let mut d = 0usize;
+        for rule in &domains {
+            if store.upsert_destination(rule).is_ok() {
+                d += 1;
+            }
+        }
+        if *state.supervisor_enabled.borrow() {
+            let _ = refresh_providers(&store, &state.api, &state.paths);
+        }
+        (a, d)
+    };
+    if *state.supervisor_enabled.borrow() {
+        let _ = refresh_apps(state);
+        let _ = state.api.close_all_connections();
+    }
+    Response::ok(json!({ "apps_imported": apps_count, "domains_imported": domains_count }))
+}
+
+fn diagnostics_cmd(state: &ControlState) -> Response {
+    let config = DaemonConfig::load(&state.config_path).ok();
+    let os_pretty = std::fs::read_to_string("/etc/os-release")
+        .ok()
+        .and_then(|s| {
+            s.lines()
+                .find_map(|l| l.strip_prefix("PRETTY_NAME="))
+                .map(|v| v.trim().trim_matches('"').to_string())
+        })
+        .unwrap_or_else(|| "Linux".into());
+    let logs_raw = std::fs::read_to_string(state.paths.home.join("mihomo.log")).unwrap_or_default();
+    let redacted_logs: Vec<String> = logs_raw
+        .lines()
+        .rev()
+        .take(100)
+        .map(redact_secrets)
+        .collect::<Vec<_>>()
+        .into_iter()
+        .rev()
+        .collect();
+    let server_count = state
+        .store
+        .lock()
+        .ok()
+        .and_then(|s| s.list_servers().ok())
+        .map(|v| v.len())
+        .unwrap_or(0);
+    Response::ok(json!({
+        "daemon_pkg_version": env!("CARGO_PKG_VERSION"),
+        "mihomo_version": state.api.version().ok().and_then(|v| v.get("version").cloned()).unwrap_or(Value::Null),
+        "os": os_pretty,
+        "configured": *state.supervisor_enabled.borrow(),
+        "server_count": server_count,
+        "nft_available": guard::nft_available(),
+        "subscription_profile": config.as_ref().map(|c| c.subscription_profile.as_str()).unwrap_or("unknown"),
+        "subscription_url_set": config.as_ref().map(|c| !c.subscription_url.trim().is_empty()).unwrap_or(false),
+        "geodata_auto_update": config.as_ref().map(|c| c.geodata_auto_update).unwrap_or(false),
+        "last_error": state.last_error.lock().ok().and_then(|v| v.clone()).map(|s| redact_secrets(&s)),
+        "logs_tail": redacted_logs,
+    }))
+}
+
+fn redact_secrets(input: &str) -> String {
+    let mut out = input.to_string();
+    for scheme in [
+        "vless://",
+        "hysteria2://",
+        "hy2://",
+        "trojan://",
+        "vmess://",
+        "ss://",
+    ] {
+        if let Some(idx) = out.find(scheme) {
+            let end = out[idx..]
+                .find(char::is_whitespace)
+                .map(|e| idx + e)
+                .unwrap_or(out.len());
+            out.replace_range(idx..end, "<redacted-uri>");
+        }
+    }
+    if let Ok(re_url) = regex::Regex::new(r"https?://[^\s\x22']+") {
+        out = re_url
+            .replace_all(&out, |caps: &regex::Captures<'_>| {
+                let u = &caps[0];
+                if u.contains("subscription") || u.contains("token") || u.contains("key=") {
+                    "<redacted-url>".to_string()
+                } else {
+                    u.to_string()
+                }
+            })
+            .into_owned();
+    }
+    if let Ok(re_uuid) = regex::Regex::new(
+        r"[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}",
+    ) {
+        out = re_uuid.replace_all(&out, "<redacted-uuid>").into_owned();
+    }
+    out
 }
 
 fn subscription_info_cmd(state: &ControlState) -> Response {
@@ -1097,7 +1645,10 @@ fn subscription_info_cmd(state: &ControlState) -> Response {
     };
     let userinfo = info.get("userinfo").cloned().unwrap_or(Value::Null);
     let upload = userinfo.get("upload").and_then(Value::as_u64).unwrap_or(0);
-    let download = userinfo.get("download").and_then(Value::as_u64).unwrap_or(0);
+    let download = userinfo
+        .get("download")
+        .and_then(Value::as_u64)
+        .unwrap_or(0);
     let total = userinfo.get("total").and_then(Value::as_u64).unwrap_or(0);
     let expire = userinfo.get("expire").and_then(Value::as_u64).unwrap_or(0);
     Response::ok(json!({
@@ -1116,12 +1667,7 @@ fn logs_tail(state: &ControlState, lines: usize) -> Response {
         return Response::ok(json!({ "logs": [] }));
     };
     let limit = lines.clamp(1, 1000);
-    let entries: Vec<Value> = body
-        .lines()
-        .rev()
-        .take(limit)
-        .map(parse_log_line)
-        .collect();
+    let entries: Vec<Value> = body.lines().rev().take(limit).map(parse_log_line).collect();
     Response::ok(json!({ "logs": entries }))
 }
 
@@ -1194,13 +1740,4 @@ fn preset_label(config: &DaemonConfig) -> &'static str {
         (_, Route::Direct) => "direct_first",
         _ => "selected",
     }
-}
-
-fn restart_service() {
-    std::thread::spawn(|| {
-        std::thread::sleep(std::time::Duration::from_millis(300));
-        let _ = std::process::Command::new("systemctl")
-            .args(["restart", "vpn-split"])
-            .status();
-    });
 }

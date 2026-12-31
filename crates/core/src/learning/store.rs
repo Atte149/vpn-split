@@ -215,6 +215,7 @@ impl SqliteStore {
         Ok(deleted)
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub fn record_learning_event(
         &self,
         key: &str,
@@ -242,7 +243,11 @@ impl SqliteStore {
         Ok(())
     }
 
-    pub fn list_events(&self, key: Option<&str>, limit: usize) -> Result<Vec<LearningEvent>, StoreError> {
+    pub fn list_events(
+        &self,
+        key: Option<&str>,
+        limit: usize,
+    ) -> Result<Vec<LearningEvent>, StoreError> {
         let conn = self.conn.lock().expect("store mutex");
         let limit = limit.clamp(1, 1000) as i64;
         let mut out = Vec::new();
@@ -293,9 +298,11 @@ impl SqliteStore {
     pub fn get_meta(&self, key: &str) -> Result<Option<String>, StoreError> {
         let conn = self.conn.lock().expect("store mutex");
         let value = conn
-            .query_row("SELECT value FROM meta WHERE key = ?1", params![key], |row| {
-                row.get(0)
-            })
+            .query_row(
+                "SELECT value FROM meta WHERE key = ?1",
+                params![key],
+                |row| row.get(0),
+            )
             .optional()?;
         Ok(value)
     }
@@ -386,9 +393,8 @@ impl SqliteStore {
 
     pub fn list_servers(&self) -> Result<Vec<ServerMeta>, StoreError> {
         let conn = self.conn.lock().expect("store mutex");
-        let mut stmt = conn.prepare(
-            "SELECT id, display_name, uri FROM servers ORDER BY display_name",
-        )?;
+        let mut stmt =
+            conn.prepare("SELECT id, display_name, uri FROM servers ORDER BY display_name")?;
         let rows = stmt.query_map([], |row| {
             Ok(ServerMeta {
                 id: row.get(0)?,
@@ -406,6 +412,12 @@ impl SqliteStore {
     pub fn delete_server(&self, id: &str) -> Result<(), StoreError> {
         let conn = self.conn.lock().expect("store mutex");
         conn.execute("DELETE FROM servers WHERE id = ?1", params![id])?;
+        Ok(())
+    }
+
+    pub fn clear_servers(&self) -> Result<(), StoreError> {
+        let conn = self.conn.lock().expect("store mutex");
+        conn.execute("DELETE FROM servers", [])?;
         Ok(())
     }
 }
@@ -520,7 +532,9 @@ mod tests {
     #[test]
     fn destination_roundtrip() {
         let store = SqliteStore::open_memory().unwrap();
-        store.upsert_destination(&rule("example.com", Route::Proxy)).unwrap();
+        store
+            .upsert_destination(&rule("example.com", Route::Proxy))
+            .unwrap();
         let got = store.get_destination("example.com").unwrap().unwrap();
         assert_eq!(got.route, Route::Proxy);
         assert_eq!(got.kind, RuleKind::Domain);
@@ -561,7 +575,9 @@ mod tests {
         manual.source = RuleSource::Manual;
         manual.pinned = true;
         store.upsert_destination(&manual).unwrap();
-        store.upsert_destination(&rule("example.com", Route::Direct)).unwrap();
+        store
+            .upsert_destination(&rule("example.com", Route::Direct))
+            .unwrap();
         assert_eq!(store.reset_learned().unwrap(), 1);
         let rules = store.list_destinations().unwrap();
         assert_eq!(rules.len(), 1);
@@ -591,8 +607,16 @@ mod tests {
     #[test]
     fn pin_toggle() {
         let store = SqliteStore::open_memory().unwrap();
-        store.upsert_destination(&rule("example.com", Route::Direct)).unwrap();
+        store
+            .upsert_destination(&rule("example.com", Route::Direct))
+            .unwrap();
         store.set_pinned("example.com", true).unwrap();
-        assert!(store.get_destination("example.com").unwrap().unwrap().pinned);
+        assert!(
+            store
+                .get_destination("example.com")
+                .unwrap()
+                .unwrap()
+                .pinned
+        );
     }
 }

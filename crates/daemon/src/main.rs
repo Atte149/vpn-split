@@ -1,10 +1,11 @@
 mod config;
+mod control;
+mod geodata_worker;
 mod guard;
 mod health;
-mod routing;
-mod control;
 mod learning;
 mod notices;
+mod routing;
 mod server_health;
 mod subscription_info;
 mod subscription_worker;
@@ -14,7 +15,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use anyhow::{bail, Context};
+use anyhow::Context;
 use tokio::sync::{mpsc, watch, Notify};
 use tracing::{error, info, warn};
 use uuid::Uuid;
@@ -90,75 +91,104 @@ async fn main() -> anyhow::Result<()> {
         store.upsert_app(&AppRule::ayugram())?;
     }
 
-    let subscription = load_subscription(&config, &paths).await?;
-    if subscription.servers.is_empty() {
-        bail!("subscription contains no usable servers");
-    }
-    info!(
-        servers = subscription.servers.len(),
-        "subscription loaded"
-    );
-    {
-        let store = store.lock().expect("store");
-        for server in &subscription.servers {
-            store.upsert_server(server)?;
-        }
-    }
-    let _ = subscription_info::write(&paths, &subscription, &config.subscription_url);
-
     let _ = supervisor::ensure_geodata(
         &mihomo_paths,
         Path::new("/usr/local/share/vpn-split/geodata"),
     );
 
-    let apps = store.lock().expect("store").list_apps()?;
-    let learned = store.lock().expect("store").list_destinations()?;
-    let generated = build_config(
-        &subscription.servers,
-        &apps,
-        &learned,
-        &config.mode(),
-        &config.runtime(),
-    )?;
-    write_all(
-        &mihomo_paths,
-        &generated,
-        &subscription.servers,
-        &apps,
-        &learned,
-    )?;
+    let last_error: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
+    let notices = Arc::new(Mutex::new(NoticeStore::default()));
+
+    let subscription = match load_subscription(&config, &paths).await {
+        Ok(sub) if !sub.servers.is_empty() => Some(sub),
+        Ok(_) => {
+            warn!("subscription contains no usable servers; starting in unconfigured idle mode");
+            *last_error.lock().expect("last_error") =
+                Some("Подписка не содержит рабочих серверов".into());
+            None
+        }
+        Err(err) => {
+            if !config.subscription_url.trim().is_empty() || paths.subscription_cache().exists() {
+                warn!(%err, "subscription unavailable on startup; starting in idle mode");
+                *last_error.lock().expect("last_error") = Some(err.to_string());
+            } else {
+                info!("no subscription configured yet; starting in unconfigured idle mode");
+            }
+            None
+        }
+    };
 
     let supervisor = Supervisor::new(config.mihomo_bin.clone(), mihomo_paths.clone());
-    supervisor.validate().context("generated mihomo config is invalid")?;
+    let mut initial_enabled = false;
+    let mut endpoints: Vec<ServerEndpoint> = Vec::new();
 
-    let _ipv6_guard = if config.ipv6_block {
-        match guard::install_ipv6_block() {
-            Ok(guard) => Some(guard),
-            Err(err) => {
-                warn!(%err, "failed to install IPv6 guard");
-                None
+    if let Some(ref sub) = subscription {
+        info!(servers = sub.servers.len(), "subscription loaded");
+        {
+            let store = store.lock().expect("store");
+            let _ = store.clear_servers();
+            for server in &sub.servers {
+                store.upsert_server(server)?;
             }
         }
-    } else {
-        None
-    };
+        let _ = subscription_info::write(&paths, sub, &config.subscription_url);
+
+        let apps = store.lock().expect("store").list_apps()?;
+        let learned = store.lock().expect("store").list_destinations()?;
+        let generated = build_config(
+            &sub.servers,
+            &apps,
+            &learned,
+            &config.mode(),
+            &config.runtime(),
+        )?;
+        write_all(&mihomo_paths, &generated, &sub.servers, &apps, &learned)?;
+        match supervisor.validate() {
+            Ok(()) => {
+                initial_enabled = true;
+                endpoints = sub
+                    .servers
+                    .iter()
+                    .map(|server| ServerEndpoint::new(&server.host, server.port))
+                    .collect();
+            }
+            Err(err) => {
+                error!(%err, "generated mihomo config is invalid; staying in idle mode");
+                *last_error.lock().expect("last_error") =
+                    Some(format!("Ошибка конфига mihomo: {err}"));
+            }
+        }
+    }
+
+    let ipv6_guard: Arc<Mutex<Option<guard::Ipv6Guard>>> = Arc::new(Mutex::new(None));
+    if initial_enabled && config.ipv6_block {
+        match guard::install_ipv6_block() {
+            Ok(g) => *ipv6_guard.lock().expect("ipv6 guard") = Some(g),
+            Err(err) => warn!(%err, "failed to install IPv6 guard"),
+        }
+    }
 
     let (log_tx, log_rx) = mpsc::channel(2048);
     let (shutdown_tx, shutdown_rx) = watch::channel(false);
     let (restart_tx, restart_rx) = watch::channel(0u64);
+    let (enabled_tx, enabled_rx) = watch::channel(initial_enabled);
     let supervisor_shutdown = shutdown_rx.clone();
+    let supervisor_enabled = enabled_rx.clone();
     let refresh = Arc::new(Notify::new());
+    let geodata_refresh = Arc::new(Notify::new());
 
     let mut supervisor_task = tokio::spawn(async move {
-        supervisor.run(log_tx, supervisor_shutdown, restart_rx).await
+        supervisor
+            .run(log_tx, supervisor_shutdown, restart_rx, supervisor_enabled)
+            .await
     });
 
-    let _routing_guard: Arc<Mutex<Option<routing::RoutingGuard>>> = Arc::new(Mutex::new(None));
-    if config.tun_enable {
-        let routing_slot = _routing_guard.clone();
+    let routing_guard: Arc<Mutex<Option<routing::RoutingGuard>>> = Arc::new(Mutex::new(None));
+    if initial_enabled && config.tun_enable {
+        let routing_slot = routing_guard.clone();
         tokio::task::spawn_blocking(move || match routing::install_rules() {
-            Ok(guard) => {
-                *routing_slot.lock().expect("routing guard") = Some(guard);
+            Ok(g) => {
+                *routing_slot.lock().expect("routing guard") = Some(g);
                 info!("installed LAN-socket routing rules");
             }
             Err(err) => {
@@ -175,7 +205,8 @@ async fn main() -> anyhow::Result<()> {
         api.clone(),
         config.tun_enable.then(|| config.tun_device.clone()),
         shutdown_rx.clone(),
-        restart_tx,
+        restart_tx.clone(),
+        enabled_rx.clone(),
     ));
 
     let mut policy_state = LearningPolicy::new(PolicyConfig {
@@ -195,16 +226,24 @@ async fn main() -> anyhow::Result<()> {
         }
     }
     let policy = Arc::new(Mutex::new(policy_state));
-    let last_error: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
-    let notices = Arc::new(Mutex::new(NoticeStore::default()));
 
     tokio::spawn(subscription_worker::run(
-        config.clone(),
+        config_path.clone(),
         paths.clone(),
         mihomo_paths.clone(),
         api.clone(),
         store.clone(),
         refresh.clone(),
+        enabled_rx.clone(),
+        shutdown_rx.clone(),
+    ));
+    tokio::spawn(geodata_worker::run(
+        config_path.clone(),
+        mihomo_paths.clone(),
+        api.clone(),
+        geodata_refresh.clone(),
+        enabled_rx.clone(),
+        restart_tx.clone(),
         shutdown_rx.clone(),
     ));
     tokio::spawn(server_health::run(
@@ -213,14 +252,10 @@ async fn main() -> anyhow::Result<()> {
         store.clone(),
         notices.clone(),
         last_error.clone(),
+        enabled_rx.clone(),
         shutdown_rx.clone(),
     ));
 
-    let endpoints: Vec<ServerEndpoint> = subscription
-        .servers
-        .iter()
-        .map(|server| ServerEndpoint::new(&server.host, server.port))
-        .collect();
     let learning_ctx = LearningContext {
         store: store.clone(),
         policy: policy.clone(),
@@ -238,11 +273,16 @@ async fn main() -> anyhow::Result<()> {
         paths: mihomo_paths,
         socket: paths.control_socket(),
         shutdown: shutdown_tx.clone(),
+        supervisor_enabled: enabled_tx,
+        supervisor_restart: restart_tx,
         refresh: refresh.clone(),
+        geodata_refresh,
+        ipv6_guard,
+        routing_guard,
         config_path: config_path.clone(),
         daemon_paths: paths.clone(),
         started_at: chrono::Utc::now().timestamp(),
-        traffic_sample: std::sync::Arc::new(std::sync::Mutex::new(None)),
+        traffic_sample: Arc::new(Mutex::new(None)),
         last_error,
         notices,
     };
@@ -252,7 +292,7 @@ async fn main() -> anyhow::Result<()> {
         }
     });
 
-    info!("vpn-split daemon running");
+    info!(configured = initial_enabled, "vpn-split daemon running");
     tokio::select! {
         _ = tokio::signal::ctrl_c() => info!("SIGINT"),
         _ = shutdown_requested() => info!("SIGTERM"),
@@ -285,7 +325,7 @@ fn harden_runtime_permissions(paths: &DaemonPaths) {
             }
         }
     }
-    let _ = std::fs::set_permissions(&paths.config_file(), std::fs::Permissions::from_mode(0o600));
+    let _ = std::fs::set_permissions(paths.config_file(), std::fs::Permissions::from_mode(0o600));
 }
 
 fn parse_config_path() -> PathBuf {
@@ -320,17 +360,13 @@ async fn load_subscription(
     paths: &DaemonPaths,
 ) -> anyhow::Result<Subscription> {
     let cache_path = paths.subscription_cache();
-    if !config.subscription_url.is_empty() {
+    if !config.subscription_url.trim().is_empty() {
         let url = config.subscription_url.clone();
-        let hwid = if config.hwid.is_empty() {
-            read_or_create_device_id(paths)?
-        } else {
-            config.hwid.clone()
-        };
-        let headers = SubscriptionHeaders {
-            hwid,
-            ..SubscriptionHeaders::default()
-        };
+        let hwid = read_or_create_hwid(config, paths)?;
+        let custom_ua = (!config.subscription_user_agent.trim().is_empty())
+            .then_some(config.subscription_user_agent.as_str());
+        let headers =
+            SubscriptionHeaders::for_profile(config.subscription_profile, hwid, custom_ua);
         let result = tokio::task::spawn_blocking(move || subscription::fetch(&url, &headers))
             .await
             .context("subscription task")?;
@@ -352,7 +388,14 @@ async fn load_subscription(
     subscription::parse_body(&body, None).map_err(|e| anyhow::anyhow!("{e}"))
 }
 
-fn read_or_create_device_id(paths: &DaemonPaths) -> anyhow::Result<String> {
+pub fn read_or_create_hwid(config: &DaemonConfig, paths: &DaemonPaths) -> anyhow::Result<String> {
+    if !config.hwid.trim().is_empty() {
+        return Ok(config.hwid.trim().to_string());
+    }
+    read_or_create_device_id(paths)
+}
+
+pub fn read_or_create_device_id(paths: &DaemonPaths) -> anyhow::Result<String> {
     let path = paths.device_id();
     if let Ok(existing) = std::fs::read_to_string(&path) {
         let existing = existing.trim().to_string();

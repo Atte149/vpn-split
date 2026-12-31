@@ -101,7 +101,11 @@ pub fn normalize_rule_key(raw: &str) -> Result<(String, RuleKind), String> {
     }
     if let Some((addr, prefix)) = without_brackets.split_once('/') {
         if prefix.parse::<u8>().is_ok() {
-            if addr.trim_matches(['[', ']']).parse::<std::net::IpAddr>().is_err() {
+            if addr
+                .trim_matches(['[', ']'])
+                .parse::<std::net::IpAddr>()
+                .is_err()
+            {
                 return Err(format!("invalid CIDR address: {without_brackets}"));
             }
             validate_cidr(without_brackets)?;
@@ -207,7 +211,11 @@ fn normalize_ip(raw: &str) -> String {
 pub fn rules_for_route(rules: &[LearnedRule], route: Route, kind: RuleKind) -> Vec<String> {
     let filtered: Vec<LearnedRule> = rules
         .iter()
-        .filter(|rule| rule.route == route && rule.kind == kind && rule.source != crate::model::RuleSource::GeoSite)
+        .filter(|rule| {
+            rule.route == route
+                && rule.kind == kind
+                && rule.source != crate::model::RuleSource::GeoSite
+        })
         .cloned()
         .collect();
     match kind {
@@ -261,7 +269,7 @@ pub fn app_payload(apps: &[AppRule]) -> Vec<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::model::{RuleSource};
+    use crate::model::RuleSource;
 
     fn learned(key: &str, route: Route, kind: RuleKind) -> LearnedRule {
         LearnedRule {

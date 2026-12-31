@@ -9,6 +9,7 @@
 **System-level split tunneling on `mihomo` for Linux — Rust daemon, CLI, and GTK4/Libadwaita client.**
 
 [![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
+[![CI](https://github.com/Atte149/vpn-split/actions/workflows/ci.yml/badge.svg)](https://github.com/Atte149/vpn-split/actions/workflows/ci.yml)
 [![Rust](https://img.shields.io/badge/Rust-Workspace-DEA584.svg)](https://www.rust-lang.org/)
 [![GTK4](https://img.shields.io/badge/GTK4-Libadwaita-4A86CF.svg)](https://gtk.org/)
 [![mihomo](https://img.shields.io/badge/core-mihomo%20TUN-2B7A78.svg)](https://wiki.metacubex.one/)
@@ -21,145 +22,114 @@ LAN ranges — on your direct connection.
 
 ## Features
 
-- **System daemon (`vpnsplitd`) + socket activation** — starts on demand via
-  `vpn-split.socket` when you open the UI or run `vpnctl`; supervises `mihomo`, refreshes
-  subscriptions (`vless://` TCP/TLS/REALITY/xhttp, `hysteria2://`), and hot-reloads
-  rule providers via the mihomo API without restarting the tunnel.
-- **Domain-level Learning v2** — learns failing destination domains (never raw IPs) from
-  mihomo `/connections`, probes candidate routes before persisting them to SQLite, protects
-  manual pins from being overwritten, and prevents route flapping.
-- **Server health & failover** — monitors the active server every 12 s and switches to the
-  fastest healthy server from the automatic group on repeated failures, emitting a desktop
-  tray notification.
-- **GTK4 / Libadwaita desktop app + SNI tray** — Russian UI covering Dashboard,
-  Applications (searchable `.desktop` catalog with Flatpak/System/User badges), Domains,
-  Learning history, Servers (subscription quota & latency), Routes, Logs, and Settings.
-- **CLI (`vpnctl`)** — `status`, `why`, `apps`, `domains`, `learned`, `pin`, `unpin`,
-  `connect`, `disconnect`, `logs`, `sub fetch`.
-- **Safety invariants** — management/LAN ranges bypass the tunnel, IPv6 queries/traffic are
-  dropped while the tunnel runs, and configured direct-AI/DoH endpoints (`#DIRECT`) bypass
-  proxy rules.
+- **One-command install, upgrade & uninstall** — installs `vpnsplitd`, `vpnctl`, pinned
+  `mihomo`, `geoip.dat`/`geosite.dat`, systemd units, cross-distro `vpnsplit` socket group
+  (+ `setfacl` for immediate access), and the Flatpak desktop client.
+- **Unconfigured-first daemon (`vpnsplitd`) + hot-reload** — starts cleanly without a
+  subscription, keeps `/run/vpn-split/control.sock` ready, lets you paste your subscription
+  URL or key right inside the UI onboarding card, and applies changes via in-process
+  hot-reload (no `systemctl restart`).
+- **Broad protocol & format support** — `vless://` (TCP/TLS/REALITY/xhttp/WS/gRPC),
+  `hysteria2://` / `hy2://`, `trojan://`, `ss://` (SIP002 & legacy), `vmess://`, raw URI
+  lists, base64, and **Clash/Mihomo YAML** subscriptions.
+- **Compatible subscription header profiles** — choose **Incy**, **Happ**, or **Custom**
+  User-Agent plus optional HWID directly in the UI.
+- **GeoData auto-update** — periodic & on-demand atomic updates of `geoip.dat` and
+  `geosite.dat` for `ru_direct`.
+- **Domain-level Learning v2** — learns failing destination domains from mihomo
+  `/connections`, probes candidates before saving to SQLite, protects manual pins, and
+  prevents flapping.
+- **Server health & failover** — monitors active server health and auto-switches on
+  repeated failures with tray notifications.
+- **GTK4 / Libadwaita desktop app + SNI tray** — onboarding, manual core reload, ping-all
+  & search on Servers, autostart minimized to tray (`--minimized`), JSON rules export/import,
+  and sanitized diagnostics copy.
+- **CLI (`vpnctl`)** — `status`, `reload`, `why`, `apps`, `domains`, `learned`, `pin`,
+  `unpin`, `connect`, `disconnect`, `logs`, `sub fetch|validate|set|clear`,
+  `geodata update`, `diagnostics`.
 
 ## Screenshots
 
 <div align="center">
-<img src="ui-prototype/shots/dashboard.png" alt="Dashboard" width="49%"/>
-<img src="ui-prototype/shots/apps.png" alt="Applications split-tunneling" width="49%"/>
+<img src="ui/shots/dashboard.png" alt="Dashboard" width="49%"/>
+<img src="ui/shots/apps.png" alt="Applications split-tunneling" width="49%"/>
 <br/>
-<img src="ui-prototype/shots/servers.png" alt="Servers and subscription quota" width="49%"/>
-<img src="ui-prototype/shots/routes.png" alt="Routing policy and leak protection" width="49%"/>
+<img src="ui/shots/servers.png" alt="Servers and subscription quota" width="49%"/>
+<img src="ui/shots/routes.png" alt="Routing policy and leak protection" width="49%"/>
 </div>
 
 ## Installation
 
-### 1. Requirements
+### One-command install (recommended)
 
-- Linux with `systemd`.
-- A `mihomo` binary (path passed to the installer).
-- Optional `geoip.dat` / `geosite.dat` in `data/geodata/`.
-- For the UI: Flatpak (recommended) or GTK4 build dependencies for a native build.
+```bash
+curl -fsSL https://raw.githubusercontent.com/Atte149/vpn-split/main/packaging/install.sh | sudo bash
+```
 
-### 2. Install the daemon
+Upgrade (preserves `/etc/vpn-split/config.toml` and SQLite rules):
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/Atte149/vpn-split/main/packaging/install.sh | sudo bash -s -- --upgrade
+```
+
+Uninstall (add `--purge` to also remove `/etc/vpn-split` and `/var/lib/vpn-split`):
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/Atte149/vpn-split/main/packaging/install.sh | sudo bash -s -- --uninstall
+```
+
+### Local build install
 
 ```bash
 git clone https://github.com/Atte149/vpn-split.git
 cd vpn-split
-
-sudo MIHOMO_BIN=/path/to/mihomo ./packaging/install.sh
-sudoedit /etc/vpn-split/config.toml
+cargo build --release
+sudo ./packaging/install.sh --local
 ```
 
-Set your subscription URL in `/etc/vpn-split/config.toml`:
-
-```toml
-subscription_url = "https://provider.example/sub/..."
-# hwid = "..."          # optional, if the provider binds by device
-```
-
-Start the daemon and check that it is alive:
+For the Flatpak UI from source:
 
 ```bash
-sudo systemctl enable --now vpn-split.service
+FORCE_BUILD=1 ./packaging/flatpak/build-flatpak.sh
+flatpak install --user dist/vpn-split-ui.flatpak
+flatpak run io.github.vpnsplit.VpnSplit
+```
+
+## First Run
+
+1. Open **VPN Split** from your app menu (or run `flatpak run io.github.vpnsplit.VpnSplit`).
+2. Paste your subscription URL (`https://...`), single proxy URI (`vless://`, `hy2://`,
+   `trojan://`, `ss://`, `vmess://`), or Clash YAML right into the onboarding card.
+3. Optionally expand **Дополнительно** to set a custom **HWID** or switch the header
+   profile (**Incy** / **Happ** / **Custom**).
+4. Click **Проверить** to verify server count & quota, then **Подключить**.
+
+Or configure from the CLI:
+
+```bash
+vpnctl sub validate "https://provider.example/sub/..." --profile happ
+vpnctl sub set "https://provider.example/sub/..." --profile happ
 vpnctl status
 ```
-
-`install.sh` installs `vpnsplitd`, `vpnctl`, the systemd units and enables
-`vpn-split.socket` (on-demand start on the first UI or `vpnctl` call).
-`vpn-split.service` is only needed if you want the tunnel to start at boot.
-
-### 3. Install the UI
-
-**Flatpak (recommended):**
-
-```bash
-# download the latest vpn-split-ui-<version>.flatpak from GitHub Releases
-flatpak install --user vpn-split-ui-<version>.flatpak
-flatpak run io.github.vpnsplit.UiPrototype
-```
-
-The Flatpak is **only the GUI**. The daemon must be installed on the host (step 2);
-the UI talks to it through `/run/vpn-split/control.sock`.
-
-**Native build:**
-
-```bash
-podman build -t vpn-split-ui-builder:latest -f ui-prototype/Containerfile.dev .
-podman run --rm --security-opt label=disable \
-  -v "$PWD/ui-prototype":/work \
-  -v "$HOME/.cargo":/cargo -v "$HOME/.rustup":/rustup \
-  -e CARGO_HOME=/cargo -e RUSTUP_HOME=/rustup \
-  -e PATH=/cargo/bin:/usr/local/bin:/usr/bin:/bin \
-  -w /work vpn-split-ui-builder:latest cargo build --release
-cd ui-prototype && ./install-ui.sh
-```
-
-### 4. First run
-
-Open **vpn-split** from the app menu. The **Dashboard** should show the daemon state.
-If it says the control socket is not responding, check:
-
-```bash
-systemctl status vpn-split.socket
-vpnctl status
-```
-
-## How to use
-
-1. **Servers** — press **Refresh subscription**. The daemon fetches the subscription and
-   shows the available servers, traffic quota and expiry date. Pick a server.
-2. **Applications** — add the applications whose traffic should go through the tunnel
-   (Flatpak, system and user `.desktop` entries are supported). Everything else stays direct.
-3. **Domains** — add domains that must use the tunnel; **Routes** shows the routing policy
-   and leak protection.
-4. **Dashboard** — toggle **Tunnel** and watch the active server, latency, traffic and uptime.
-5. **Learning** — automatic domain learning; **Logs** — daemon events;
-   **Settings** — mode, IPv6 blocking and server failover.
-
-### Subscription
-
-- The subscription URL is stored only in `/etc/vpn-split/config.toml`; the UI never displays it.
-- After changing `subscription_url`, restart the daemon:
-
-  ```bash
-  sudo systemctl restart vpn-split.service
-  ```
-
-- Quota and expiry are read from the provider's `subscription-userinfo` header.
-- If your provider binds the subscription to a device, set `hwid` in the same config.
 
 ## Configuration
 
-Daemon config template lives in [`data/config.toml.example`](data/config.toml.example)
-(installed to `/etc/vpn-split/config.toml`, mode `0600`):
+Daemon config lives at `/etc/vpn-split/config.toml` (mode `0600`; template in
+[`data/config.toml.example`](data/config.toml.example)):
 
 | Key | Purpose |
 |---|---|
-| `subscription_url` | provider subscription endpoint (secret) |
+| `subscription_url` | provider subscription endpoint (editable from UI/CLI) |
+| `subscription_profile` | `incy` / `happ` / `custom` compatible header profile |
+| `subscription_user_agent` | custom User-Agent when profile is `custom` |
+| `hwid` | optional device ID (defaults to generated UUID in `/var/lib/vpn-split/device_id`) |
 | `app_scope` | `include` / `exclude` / `all` |
 | `default_route` | `proxy` or `direct` |
-| `ru_direct` | bypass RU geosite rules straight to direct |
+| `ru_direct` | bypass RU geosite/geoip rules straight to direct |
+| `geodata_auto_update` | auto-update `geoip.dat` & `geosite.dat` |
+| `geodata_update_hours` | update interval in hours (default `168`) |
 | `learning` | `off` / `normal` / `aggressive` domain auto-learning |
-| `ipv6_block` | drop external IPv6 while the tunnel is active |
+| `ipv6_block` | drop external IPv6 via `nftables` while the tunnel is active |
 | `server_failover` | auto-switch on repeated server health failures |
 
 ## Architecture
@@ -167,12 +137,12 @@ Daemon config template lives in [`data/config.toml.example`](data/config.toml.ex
 ```text
 vpn-split/
 ├── crates/
-│   ├── core/          # subscription parser, mihomo config generator, rules, SQLite models
-│   ├── daemon/        # vpnsplitd: mihomo supervisor, learning v2, health failover, Unix socket
+│   ├── core/          # URI & Clash YAML parser, header profiles, mihomo config, SQLite
+│   ├── daemon/        # vpnsplitd: idle/reload supervisor, learning v2, geodata updater, IPC
 │   └── cli/           # vpnctl CLI client
-├── ui-prototype/      # GTK4 / Libadwaita desktop app + StatusNotifierItem tray
+├── ui/                # GTK4 / Libadwaita desktop app + StatusNotifierItem tray
 ├── data/              # config.toml.example, systemd units, NetworkManager dispatcher
-├── packaging/         # install.sh, Containerfile
+├── packaging/         # universal install.sh, Flatpak builder, Containerfile
 └── docs/              # architecture, control-api, mihomo-recon
 ```
 
@@ -181,7 +151,6 @@ vpn-split/
 - [`docs/architecture.md`](docs/architecture.md) — modules, data flow, learning policy, security
 - [`docs/control-api.md`](docs/control-api.md) — Unix control socket protocol
 - [`docs/mihomo-recon.md`](docs/mihomo-recon.md) — `mihomo` API/log/connection behavior
-- [`ui-prototype/docs/ui-prototype.md`](ui-prototype/docs/ui-prototype.md) — desktop UI contract & screens
 
 ## License
 

@@ -181,11 +181,7 @@ pub fn keepalive_install_present() -> bool {
     keepalive_binary().is_file()
 }
 
-fn push_discovered(
-    found: &mut Vec<(PathBuf, TargetKind)>,
-    path: PathBuf,
-    kind: TargetKind,
-) {
+fn push_discovered(found: &mut Vec<(PathBuf, TargetKind)>, path: PathBuf, kind: TargetKind) {
     if !path.is_file() {
         return;
     }
@@ -483,8 +479,7 @@ pub fn cleanup_legacy_hosts_at(path: &Path) -> Result<HostsCleanup, String> {
     };
     let backup = hosts_backup_path(path);
     if !backup.exists() {
-        fs::copy(path, &backup)
-            .map_err(|err| format!("backup {}: {err}", backup.display()))?;
+        fs::copy(path, &backup).map_err(|err| format!("backup {}: {err}", backup.display()))?;
     }
     write_atomic_preserve_mode(path, stripped.as_bytes())
         .map_err(|err| format!("write {}: {err}", path.display()))?;
@@ -666,7 +661,8 @@ fn collect_recent_logs(dir: &Path, out: &mut Vec<(std::time::SystemTime, PathBuf
         let Some(name) = p.file_name().and_then(|s| s.to_str()) else {
             continue;
         };
-        if !(name.starts_with("cli-") || name.starts_with("acp-server-") || name.ends_with(".log")) {
+        if !(name.starts_with("cli-") || name.starts_with("acp-server-") || name.ends_with(".log"))
+        {
             continue;
         }
         if let Ok(meta) = entry.metadata() {
@@ -814,7 +810,8 @@ fn write_atomic_preserve_mode(target: &Path, data: &[u8]) -> std::io::Result<()>
     {
         use std::os::unix::fs::PermissionsExt;
         if let Ok(meta) = fs::metadata(target) {
-            let _ = fs::set_permissions(&tmp, fs::Permissions::from_mode(meta.permissions().mode()));
+            let _ =
+                fs::set_permissions(&tmp, fs::Permissions::from_mode(meta.permissions().mode()));
         }
     }
 
@@ -920,10 +917,7 @@ mod tests {
             fs::read_to_string(hosts_backup_path(&hosts)).unwrap(),
             payload
         );
-        assert_eq!(
-            fs::read_to_string(&hosts).unwrap(),
-            "127.0.0.1 localhost\n"
-        );
+        assert_eq!(fs::read_to_string(&hosts).unwrap(), "127.0.0.1 localhost\n");
         let mode = fs::metadata(&hosts).unwrap().permissions().mode() & 0o777;
         assert_eq!(mode, 0o644);
 
@@ -936,10 +930,7 @@ mod tests {
 
     #[test]
     fn counts_signatures_across_chunk_boundaries() {
-        let dir = std::env::temp_dir().join(format!(
-            "vpnsplit-count-test-{}",
-            std::process::id()
-        ));
+        let dir = std::env::temp_dir().join(format!("vpnsplit-count-test-{}", std::process::id()));
         let _ = fs::create_dir_all(&dir);
         let blob = dir.join("blob.bin");
         let mut data = vec![b'a'; 1024 * 1024 - 5];

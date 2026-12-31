@@ -1,6 +1,6 @@
 <?xml version="1.0" encoding="UTF-8"?>
 <component type="desktop-application">
-  <id>io.github.vpnsplit.UiPrototype</id>
+  <id>io.github.vpnsplit.VpnSplit</id>
   <name>VPN Split</name>
   <summary>Split tunneling for mihomo</summary>
   <metadata_license>MIT</metadata_license>
@@ -13,14 +13,15 @@
     <p>
       The GTK4 client talks to the local vpnsplitd daemon over its control socket. It shows
       the tunnel state, subscription quota, servers, selected applications, learned domains,
-      routes, logs and settings.
+      routes, logs and settings, and supports onboarding and editing subscriptions directly
+      in the UI.
     </p>
     <p>
       The daemon must be installed on the host separately; this Flatpak contains only the
       desktop client.
     </p>
   </description>
-  <launchable type="desktop-id">io.github.vpnsplit.UiPrototype.desktop</launchable>
+  <launchable type="desktop-id">io.github.vpnsplit.VpnSplit.desktop</launchable>
   <url type="homepage">https://github.com/Atte149/vpn-split</url>
   <provides>
     <binary>vpn-split-ui</binary>
@@ -31,6 +32,6 @@
   </categories>
   <content_rating type="oars-1.1"/>
   <releases>
-    <release version="0.1.0" date="2026-11-27"/>
+    <release version="0.1.0" date="2026-12-31"/>
   </releases>
 </component>

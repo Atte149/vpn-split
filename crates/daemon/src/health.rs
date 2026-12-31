@@ -8,12 +8,13 @@ use vpnsplit_core::mihomo::MihomoApi;
 
 /// Watch mihomo's API and the TUN device. Three consecutive failures trigger
 /// a supervised restart; the restart loop in `supervisor` recreates TUN and
-/// its routes.
+/// its routes. Does nothing while `enabled` is false.
 pub async fn run(
     api: MihomoApi,
     tun_device: Option<String>,
     mut shutdown: watch::Receiver<bool>,
     restart: watch::Sender<u64>,
+    enabled: watch::Receiver<bool>,
 ) {
     let mut interval = tokio::time::interval(Duration::from_secs(15));
     interval.tick().await; // consume the immediate first tick; give mihomo time to start
@@ -26,6 +27,10 @@ pub async fn run(
         }
         if *shutdown.borrow() {
             break;
+        }
+        if !*enabled.borrow() {
+            failures = 0;
+            continue;
         }
 
         let api_ok = api.version().is_ok();

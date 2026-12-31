@@ -1304,6 +1304,7 @@ dependencies = [
  "anyhow",
  "chrono",
  "libc",
+ "regex",
  "serde",
  "serde_json",
  "socket2",
@@ -1311,6 +1312,7 @@ dependencies = [
  "toml",
  "tracing",
  "tracing-subscriber",
+ "ureq",
  "uuid",
  "vpnsplit-core",
 ]

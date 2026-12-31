@@ -40,7 +40,9 @@ enum Command {
     /// Show tunnel status from vpnsplitd.
     Status,
     /// Show why a destination is routed the way it is.
-    Why { key: String },
+    Why {
+        key: String,
+    },
     /// Manage the app include-list.
     Apps {
         #[command(subcommand)]
@@ -63,10 +65,21 @@ enum Command {
         route: String,
     },
     /// Remove a manual pin.
-    Unpin { key: String },
+    Unpin {
+        key: String,
+    },
     /// Logical tunnel connect/disconnect (does not stop the daemon).
     Connect,
     Disconnect,
+    /// Rebuild config, validate, and hot-reload mihomo inside vpnsplitd.
+    Reload,
+    /// Manage GeoData files (geoip.dat / geosite.dat).
+    Geodata {
+        #[command(subcommand)]
+        command: GeodataCommand,
+    },
+    /// Print sanitized diagnostics JSON (secrets redacted).
+    Diagnostics,
     /// Read the mihomo log tail.
     Logs {
         #[arg(long, default_value_t = 100)]
@@ -101,13 +114,45 @@ enum AntigravityCommand {
 }
 
 #[derive(Subcommand)]
+enum GeodataCommand {
+    /// Download updated geoip.dat and geosite.dat and reload mihomo.
+    Update,
+}
+
+#[derive(Subcommand)]
 enum SubCommand {
     Fetch {
         #[arg(long, env = "VPNSPLIT_SUB_URL")]
         url: String,
         #[arg(long, env = "VPNSPLIT_HWID", default_value = "")]
         hwid: String,
+        #[arg(long, value_parser = ["incy", "happ", "custom"], default_value = "incy")]
+        profile: String,
+        #[arg(long, default_value = "")]
+        user_agent: String,
     },
+    /// Validate a subscription URL, proxy URI(s), or Clash YAML without saving.
+    Validate {
+        input: String,
+        #[arg(long)]
+        hwid: Option<String>,
+        #[arg(long, value_parser = ["incy", "happ", "custom"])]
+        profile: Option<String>,
+        #[arg(long)]
+        user_agent: Option<String>,
+    },
+    /// Save a subscription URL, proxy URI(s), or Clash YAML and hot-reload mihomo.
+    Set {
+        input: String,
+        #[arg(long)]
+        hwid: Option<String>,
+        #[arg(long, value_parser = ["incy", "happ", "custom"])]
+        profile: Option<String>,
+        #[arg(long)]
+        user_agent: Option<String>,
+    },
+    /// Clear the configured subscription and stop the tunnel.
+    Clear,
 }
 
 #[derive(Subcommand)]
@@ -141,7 +186,9 @@ enum DomainsCommand {
         #[arg(long, value_parser = ["direct", "proxy"], default_value = "proxy")]
         route: String,
     },
-    Delete { key: String },
+    Delete {
+        key: String,
+    },
     ResetLearned,
 }
 
@@ -162,11 +209,15 @@ fn main() -> anyhow::Result<()> {
     let socket = cli.socket;
     match cli.command {
         Command::Sub { command } => match command {
-            SubCommand::Fetch { url, hwid } => {
-                let headers = SubscriptionHeaders {
-                    hwid,
-                    ..SubscriptionHeaders::default()
-                };
+            SubCommand::Fetch {
+                url,
+                hwid,
+                profile,
+                user_agent,
+            } => {
+                let profile = vpnsplit_core::model::SubscriptionProfile::from_str_lossy(&profile);
+                let custom_ua = (!user_agent.trim().is_empty()).then_some(user_agent.as_str());
+                let headers = SubscriptionHeaders::for_profile(profile, hwid, custom_ua);
                 let sub = subscription::fetch(&url, &headers)?;
                 println!(
                     "{}",
@@ -184,6 +235,37 @@ fn main() -> anyhow::Result<()> {
                     }))?
                 );
             }
+            SubCommand::Validate {
+                input,
+                hwid,
+                profile,
+                user_agent,
+            } => print(&call(
+                &socket,
+                json!({
+                    "cmd": "subscription_validate",
+                    "input": input,
+                    "hwid": hwid,
+                    "profile": profile,
+                    "user_agent": user_agent,
+                }),
+            )?),
+            SubCommand::Set {
+                input,
+                hwid,
+                profile,
+                user_agent,
+            } => print(&call(
+                &socket,
+                json!({
+                    "cmd": "subscription_set",
+                    "input": input,
+                    "hwid": hwid,
+                    "profile": profile,
+                    "user_agent": user_agent,
+                }),
+            )?),
+            SubCommand::Clear => print(&call(&socket, json!({ "cmd": "subscription_clear" }))?),
         },
         Command::Status => print(&call(&socket, json!({ "cmd": "ui_status" }))?),
         Command::Why { key } => print(&call(&socket, json!({ "cmd": "why", "key": key }))?),
@@ -231,9 +313,10 @@ fn main() -> anyhow::Result<()> {
                     json!({ "cmd": "domains_add_many", "keys": keys, "route": route, "pinned": true }),
                 )?)
             }
-            DomainsCommand::Delete { key } => {
-                print(&call(&socket, json!({ "cmd": "domains_delete", "key": key }))?)
-            }
+            DomainsCommand::Delete { key } => print(&call(
+                &socket,
+                json!({ "cmd": "domains_delete", "key": key }),
+            )?),
             DomainsCommand::ResetLearned => {
                 print(&call(&socket, json!({ "cmd": "learned_reset_all" }))?)
             }
@@ -258,6 +341,11 @@ fn main() -> anyhow::Result<()> {
         Command::Unpin { key } => print(&call(&socket, json!({ "cmd": "unpin", "key": key }))?),
         Command::Connect => print(&call(&socket, json!({ "cmd": "connect" }))?),
         Command::Disconnect => print(&call(&socket, json!({ "cmd": "disconnect" }))?),
+        Command::Reload => print(&call(&socket, json!({ "cmd": "reload" }))?),
+        Command::Geodata { command } => match command {
+            GeodataCommand::Update => print(&call(&socket, json!({ "cmd": "geodata_update" }))?),
+        },
+        Command::Diagnostics => print(&call(&socket, json!({ "cmd": "diagnostics" }))?),
         Command::Logs { lines } => print(&call(
             &socket,
             json!({ "cmd": "logs_tail", "lines": lines }),

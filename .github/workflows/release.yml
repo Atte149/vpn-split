@@ -9,6 +9,40 @@ permissions:
   contents: write
 
 jobs:
+  daemon:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Build daemon and CLI
+        run: cargo build --release -p vpnsplit-daemon -p vpnsplit-cli
+
+      - name: Package daemon tarball
+        run: |
+          mkdir -p pkg/systemd pkg/geodata
+          cp target/release/vpnsplitd target/release/vpnctl pkg/
+          cp data/config.toml.example pkg/
+          cp data/systemd/* pkg/systemd/
+          cp data/NetworkManager/dispatcher.d/90-vpn-split pkg/
+          # Bundle latest geodata if reachable; installer falls back to download
+          curl -fsSL -o pkg/geodata/geoip.dat \
+            https://github.com/MetaCubeX/meta-rules-dat/releases/download/latest/geoip.dat || true
+          curl -fsSL -o pkg/geodata/geosite.dat \
+            https://github.com/MetaCubeX/meta-rules-dat/releases/download/latest/geosite.dat || true
+          tar -czf vpn-split-daemon-linux-x86_64.tar.gz -C pkg .
+          ls -lh vpn-split-daemon-linux-x86_64.tar.gz
+
+      - name: Upload daemon artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: daemon-x86_64
+          path: vpn-split-daemon-linux-x86_64.tar.gz
+          if-no-files-found: error
+
   flatpak:
     runs-on: ubuntu-latest
     steps:
@@ -37,25 +71,40 @@ jobs:
       - name: Verify bundle
         run: |
           flatpak install --user -y dist/vpn-split-ui.flatpak
-          flatpak info --user io.github.vpnsplit.UiPrototype
+          flatpak info --user io.github.vpnsplit.VpnSplit
           ls -lh dist/vpn-split-ui.flatpak
 
       - name: Prepare release asset
         run: |
           VERSION="${GITHUB_REF_NAME#v}"
-          echo "VERSION=$VERSION" >> "$GITHUB_ENV"
           cp dist/vpn-split-ui.flatpak "vpn-split-ui-${VERSION}.flatpak"
 
-      - name: Upload workflow artifact
+      - name: Upload Flatpak artifact
         uses: actions/upload-artifact@v4
         with:
-          name: vpn-split-ui-${{ github.ref_name }}
-          path: vpn-split-ui-${{ env.VERSION }}.flatpak
+          name: flatpak-ui
+          path: vpn-split-ui-*.flatpak
           if-no-files-found: error
+
+  publish:
+    needs: [daemon, flatpak]
+    runs-on: ubuntu-latest
+    steps:
+      - name: Download artifacts
+        uses: actions/download-artifact@v4
+        with:
+          path: release-assets
+          merge-multiple: true
+
+      - name: Generate SHA256SUMS
+        run: |
+          cd release-assets
+          sha256sum * > SHA256SUMS
+          cat SHA256SUMS
 
       - name: Publish GitHub Release
         if: startsWith(github.ref, 'refs/tags/v')
         uses: softprops/action-gh-release@v2
         with:
-          files: vpn-split-ui-${{ env.VERSION }}.flatpak
+          files: release-assets/*
           generate_release_notes: true

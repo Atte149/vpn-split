@@ -3,7 +3,7 @@ use std::collections::{HashMap, VecDeque};
 use serde::{Deserialize, Serialize};
 
 use crate::learning::event::ErrorClass;
-use crate::model::{LearningMode, LearnedRule, Route, RuleSource};
+use crate::model::{LearnedRule, LearningMode, Route, RuleSource};
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct PolicyConfig {
@@ -488,9 +488,21 @@ mod tests {
     fn ru_window_expires() {
         let mut policy = policy();
         policy.on_failure("yandex.ru", Route::Direct, true, ErrorClass::Timeout, 0);
-        policy.on_failure("yandex.ru", Route::Direct, true, ErrorClass::Timeout, 10 * 60);
+        policy.on_failure(
+            "yandex.ru",
+            Route::Direct,
+            true,
+            ErrorClass::Timeout,
+            10 * 60,
+        );
         assert_eq!(
-            policy.on_failure("yandex.ru", Route::Direct, true, ErrorClass::Timeout, 40 * 60),
+            policy.on_failure(
+                "yandex.ru",
+                Route::Direct,
+                true,
+                ErrorClass::Timeout,
+                40 * 60
+            ),
             Action::None
         );
     }

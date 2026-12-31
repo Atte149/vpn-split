@@ -18,7 +18,11 @@ impl Default for DaemonPaths {
 }
 
 impl DaemonPaths {
-    pub fn new(config_dir: impl Into<PathBuf>, state_dir: impl Into<PathBuf>, runtime_dir: impl Into<PathBuf>) -> Self {
+    pub fn new(
+        config_dir: impl Into<PathBuf>,
+        state_dir: impl Into<PathBuf>,
+        runtime_dir: impl Into<PathBuf>,
+    ) -> Self {
         Self {
             config_dir: config_dir.into(),
             state_dir: state_dir.into(),

@@ -7,7 +7,7 @@ ListenStream=/run/vpn-split/control.sock
 Service=vpn-split.service
 SocketMode=0660
 SocketUser=root
-SocketGroup=wheel
+SocketGroup=vpnsplit
 DirectoryMode=0755
 RemoveOnStop=yes
 

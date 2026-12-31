@@ -27,21 +27,41 @@ impl Supervisor {
         validate(&self.bin, &self.paths).map_err(|e| anyhow::anyhow!("{e}"))
     }
 
-    /// Spawn mihomo and supervise it. Every stdout/stderr line is forwarded to
-    /// `log_tx` and appended to `mihomo.log`; the learning worker parses them.
+    /// Spawn mihomo and supervise it. When `enabled` is false (e.g. daemon is
+    /// in unconfigured idle mode), mihomo stays stopped until `enabled` flips
+    /// back to true.
     pub async fn run(
         &self,
         log_tx: mpsc::Sender<String>,
         mut shutdown: watch::Receiver<bool>,
         mut restart: watch::Receiver<u64>,
+        mut enabled: watch::Receiver<bool>,
     ) -> anyhow::Result<()> {
         'outer: loop {
             if *shutdown.borrow() {
                 break;
             }
+            if !*enabled.borrow() {
+                info!("mihomo supervisor idle (awaiting configuration)");
+                tokio::select! {
+                    changed = enabled.changed() => {
+                        if changed.is_err() {
+                            break 'outer;
+                        }
+                        continue 'outer;
+                    }
+                    _ = shutdown.changed() => {
+                        if *shutdown.borrow() {
+                            break 'outer;
+                        }
+                        continue 'outer;
+                    }
+                }
+            }
+
             rotate_log(&self.paths.home.join("mihomo.log"));
             info!(bin = %self.bin.display(), "starting mihomo");
-            let mut child = Command::new(&self.bin)
+            let mut child = match Command::new(&self.bin)
                 .arg("-d")
                 .arg(&self.paths.home)
                 .arg("-f")
@@ -50,7 +70,23 @@ impl Supervisor {
                 .stderr(std::process::Stdio::piped())
                 .kill_on_drop(true)
                 .spawn()
-                .with_context(|| format!("spawn {}", self.bin.display()))?;
+                .with_context(|| format!("spawn {}", self.bin.display()))
+            {
+                Ok(child) => child,
+                Err(err) => {
+                    error!(%err, "failed to spawn mihomo; retrying");
+                    tokio::select! {
+                        _ = tokio::time::sleep(Duration::from_secs(3)) => continue 'outer,
+                        _ = shutdown.changed() => {
+                            if *shutdown.borrow() {
+                                break 'outer;
+                            }
+                            continue 'outer;
+                        }
+                        _ = enabled.changed() => continue 'outer,
+                    }
+                }
+            };
 
             let stdout = child.stdout.take();
             let stderr = child.stderr.take();
@@ -103,9 +139,19 @@ impl Supervisor {
                     }
                     continue;
                 }
+                _ = enabled.changed() => {
+                    if !*enabled.borrow() {
+                        info!("stopping mihomo (daemon entering idle mode)");
+                        let _ = child.kill().await;
+                        let _ = child.wait().await;
+                        continue 'outer;
+                    }
+                    continue;
+                }
                 _ = restart.changed() => {
-                    warn!("watchdog requested mihomo restart");
+                    info!("restarting mihomo");
                     let _ = child.kill().await;
+                    let _ = child.wait().await;
                     continue 'outer;
                 }
             };
@@ -116,6 +162,9 @@ impl Supervisor {
             }
             if *shutdown.borrow() {
                 break;
+            }
+            if !*enabled.borrow() {
+                continue;
             }
             tokio::time::sleep(Duration::from_secs(2)).await;
         }

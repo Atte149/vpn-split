@@ -211,16 +211,21 @@ impl Worker {
 
     async fn handle_probe(&mut self, result: ProbeResult) {
         let now = Utc::now().timestamp();
-        let action = self
-            .ctx
-            .policy
-            .lock()
-            .expect("policy")
-            .on_probe_result(&result.key, result.from, result.to, result.success, now);
+        let action = self.ctx.policy.lock().expect("policy").on_probe_result(
+            &result.key,
+            result.from,
+            result.to,
+            result.success,
+            now,
+        );
         self.record(
             &result.key,
             result.to,
-            if result.success { "probe_ok" } else { "probe_fail" },
+            if result.success {
+                "probe_ok"
+            } else {
+                "probe_fail"
+            },
             None,
             None,
             None,
@@ -276,6 +281,7 @@ impl Worker {
         normalize_learned_domain(&host)
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn record(
         &self,
         key: &str,
@@ -287,15 +293,8 @@ impl Worker {
         ts: i64,
     ) {
         let store = self.ctx.store.lock().expect("store");
-        let _ = store.record_learning_event(
-            key,
-            route,
-            outcome,
-            error_class,
-            destination,
-            process,
-            ts,
-        );
+        let _ =
+            store.record_learning_event(key, route, outcome, error_class, destination, process, ts);
     }
 
     fn set_last_error(&self, message: String) {
@@ -346,7 +345,8 @@ pub fn refresh_providers(
         &paths.learned_proxy,
         &rules_for_source_route(&rules, RuleSource::Learned, Route::Proxy, RuleKind::Domain),
     )?;
-    let mut direct_ips = rules_for_source_route(&rules, RuleSource::Manual, Route::Direct, RuleKind::Ip);
+    let mut direct_ips =
+        rules_for_source_route(&rules, RuleSource::Manual, Route::Direct, RuleKind::Ip);
     direct_ips.extend(rules_for_source_route(
         &rules,
         RuleSource::Learned,
@@ -354,7 +354,8 @@ pub fn refresh_providers(
         RuleKind::Ip,
     ));
     write_provider(&paths.learned_direct_ip, &direct_ips)?;
-    let mut proxy_ips = rules_for_source_route(&rules, RuleSource::Manual, Route::Proxy, RuleKind::Ip);
+    let mut proxy_ips =
+        rules_for_source_route(&rules, RuleSource::Manual, Route::Proxy, RuleKind::Ip);
     proxy_ips.extend(rules_for_source_route(
         &rules,
         RuleSource::Learned,
@@ -610,9 +611,15 @@ mod tests {
 
     #[test]
     fn splits_hosts_and_ports() {
-        assert_eq!(split_host_port("example.com:443"), Some(("example.com".into(), 443)));
+        assert_eq!(
+            split_host_port("example.com:443"),
+            Some(("example.com".into(), 443))
+        );
         assert_eq!(split_host_port("1.2.3.4"), Some(("1.2.3.4".into(), 443)));
-        assert_eq!(split_host_port("[2001:db8::1]:8443"), Some(("2001:db8::1".into(), 8443)));
+        assert_eq!(
+            split_host_port("[2001:db8::1]:8443"),
+            Some(("2001:db8::1".into(), 8443))
+        );
     }
 
     #[test]
@@ -636,8 +643,14 @@ mod tests {
         });
         let mut map = IpDomainMap::default();
         map.ingest(&value, 100);
-        assert_eq!(map.resolve("140.82.121.6:443", 101), Some("api.github.com".into()));
-        assert_eq!(map.resolve("140.82.121.6:8443", 101), Some("api.github.com".into()));
+        assert_eq!(
+            map.resolve("140.82.121.6:443", 101),
+            Some("api.github.com".into())
+        );
+        assert_eq!(
+            map.resolve("140.82.121.6:8443", 101),
+            Some("api.github.com".into())
+        );
     }
 
     #[test]

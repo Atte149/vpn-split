@@ -90,6 +90,8 @@ impl MockState {
         Self {
             status: Status {
                 connection: ConnectionState::Connected,
+                configured: true,
+                nft_available: true,
                 preset: ModePreset::Selected,
                 server: Some("Германия — Франкфурт".to_string()),
                 server_group: Some("Автовыбор".to_string()),
@@ -124,15 +126,22 @@ impl MockState {
             settings: AppSettings {
                 subscription_url_masked:
                     "https://sub.example.com/api/v1/client/subscribe?token=***f3a9".to_string(),
+                subscription_url_set: true,
+                hwid: "mock-hwid-0001".to_string(),
+                subscription_profile: "incy".to_string(),
+                subscription_user_agent: String::new(),
                 refresh_hours: 6,
                 direct_dns: "https://1.1.1.1/dns-query".to_string(),
                 proxy_dns: "https://1.1.1.1/dns-query".to_string(),
                 ipv6_blocked: true,
+                geodata_auto_update: true,
+                geodata_update_hours: 168,
+                nft_available: true,
                 fail_open: true,
                 api_secret_set: true,
-                core_path: "/usr/lib/vpn-split/mihomo".to_string(),
+                core_path: "/usr/local/libexec/vpn-split/mihomo".to_string(),
                 socket_path: DEFAULT_SOCKET.to_string(),
-                config_path: "/etc/vpn-split/config.yaml".to_string(),
+                config_path: "/etc/vpn-split/config.toml".to_string(),
             },
             logs: seeded_logs(),
         }
@@ -790,6 +799,70 @@ impl DaemonClient for MockDaemonClient {
         Ok(state.subscription.clone())
     }
 
+    async fn ping_all_servers(&self) -> Result<()> {
+        self.guard()?;
+        Ok(())
+    }
+
+    async fn validate_subscription(
+        &self,
+        input: &str,
+        _hwid: Option<&str>,
+        _profile: Option<&str>,
+        _user_agent: Option<&str>,
+    ) -> Result<SubscriptionPreview> {
+        self.guard()?;
+        if input.trim().is_empty() {
+            return Err(ClientError::rejected("введите ссылку или ключ"));
+        }
+        Ok(SubscriptionPreview {
+            is_url: input.trim().starts_with("http"),
+            url_masked: "https://example.com/***".to_string(),
+            server_count: 5,
+            protocols: vec!["vless".into(), "hysteria2".into()],
+            used_bytes: 12 * 1024 * 1024 * 1024,
+            total_bytes: 100 * 1024 * 1024 * 1024,
+            expire_at: Some(1_800_000_000),
+        })
+    }
+
+    async fn set_subscription(
+        &self,
+        input: &str,
+        hwid: Option<&str>,
+        profile: Option<&str>,
+        user_agent: Option<&str>,
+    ) -> Result<SubscriptionPreview> {
+        let preview = self
+            .validate_subscription(input, hwid, profile, user_agent)
+            .await?;
+        let mut state = self.state.borrow_mut();
+        state.status.configured = true;
+        state.status.connection = ConnectionState::Connected;
+        if let Some(h) = hwid {
+            state.settings.hwid = h.to_string();
+        }
+        if let Some(p) = profile {
+            state.settings.subscription_profile = p.to_string();
+        }
+        if let Some(ua) = user_agent {
+            state.settings.subscription_user_agent = ua.to_string();
+        }
+        state.settings.subscription_url_masked = preview.url_masked.clone();
+        state.settings.subscription_url_set = preview.is_url;
+        Ok(preview)
+    }
+
+    async fn clear_subscription(&self) -> Result<()> {
+        self.guard()?;
+        let mut state = self.state.borrow_mut();
+        state.status.configured = false;
+        state.status.connection = ConnectionState::Unconfigured;
+        state.settings.subscription_url_masked.clear();
+        state.settings.subscription_url_set = false;
+        Ok(())
+    }
+
     async fn routing(&self) -> Result<RoutingSettings> {
         self.guard()?;
         Ok(self.state.borrow().routing.clone())
@@ -867,5 +940,30 @@ impl DaemonClient for MockDaemonClient {
             ),
         );
         Ok(())
+    }
+
+    async fn reload_core(&self) -> Result<()> {
+        self.guard()?;
+        Ok(())
+    }
+
+    async fn update_geodata(&self) -> Result<()> {
+        self.guard()?;
+        Ok(())
+    }
+
+    async fn export_rules(&self) -> Result<String> {
+        self.guard()?;
+        Ok(r#"{"version":1,"apps":[],"domains":[]}"#.to_string())
+    }
+
+    async fn import_rules(&self, _json: &str) -> Result<()> {
+        self.guard()?;
+        Ok(())
+    }
+
+    async fn diagnostics(&self) -> Result<String> {
+        self.guard()?;
+        Ok(r#"{"daemon_pkg_version":"0.1.0","configured":true,"mock":true}"#.to_string())
     }
 }

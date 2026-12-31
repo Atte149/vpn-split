@@ -2,12 +2,16 @@ use std::path::PathBuf;
 
 use anyhow::Context;
 use serde::{Deserialize, Serialize};
-use vpnsplit_core::model::{AppScope, LearningMode, Route, RuntimeConfig};
+use vpnsplit_core::model::{AppScope, LearningMode, Route, RuntimeConfig, SubscriptionProfile};
 use vpnsplit_core::paths::DaemonPaths;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct DaemonConfig {
     pub subscription_url: String,
+    #[serde(default)]
+    pub subscription_profile: SubscriptionProfile,
+    #[serde(default)]
+    pub subscription_user_agent: String,
     #[serde(default = "default_refresh_hours")]
     pub subscription_refresh_hours: u64,
     pub hwid: String,
@@ -28,6 +32,14 @@ pub struct DaemonConfig {
     pub proxy_dns: Vec<String>,
     pub geodata_mode: bool,
     #[serde(default = "default_true")]
+    pub geodata_auto_update: bool,
+    #[serde(default = "default_geodata_update_hours")]
+    pub geodata_update_hours: u64,
+    #[serde(default = "default_geoip_url")]
+    pub geodata_geoip_url: String,
+    #[serde(default = "default_geosite_url")]
+    pub geodata_geosite_url: String,
+    #[serde(default = "default_true")]
     pub ipv6_block: bool,
     #[serde(default = "default_management_bypass")]
     pub management_bypass: Vec<String>,
@@ -45,6 +57,18 @@ pub struct DaemonConfig {
 
 fn default_refresh_hours() -> u64 {
     6
+}
+
+fn default_geodata_update_hours() -> u64 {
+    168
+}
+
+fn default_geoip_url() -> String {
+    "https://github.com/MetaCubeX/meta-rules-dat/releases/download/latest/geoip.dat".into()
+}
+
+fn default_geosite_url() -> String {
+    "https://github.com/MetaCubeX/meta-rules-dat/releases/download/latest/geosite.dat".into()
 }
 
 fn default_true() -> bool {
@@ -76,6 +100,8 @@ impl Default for DaemonConfig {
         let paths = DaemonPaths::default();
         Self {
             subscription_url: String::new(),
+            subscription_profile: SubscriptionProfile::Incy,
+            subscription_user_agent: String::new(),
             subscription_refresh_hours: 6,
             hwid: String::new(),
             mihomo_bin: paths.mihomo_bin(),
@@ -94,6 +120,10 @@ impl Default for DaemonConfig {
             direct_dns: vec!["https://1.1.1.1/dns-query".into()],
             proxy_dns: vec!["https://1.1.1.1/dns-query".into()],
             geodata_mode: true,
+            geodata_auto_update: true,
+            geodata_update_hours: 168,
+            geodata_geoip_url: default_geoip_url(),
+            geodata_geosite_url: default_geosite_url(),
             ipv6_block: true,
             management_bypass: vpnsplit_core::model::RuntimeConfig::default().management_bypass,
             server_failover: true,

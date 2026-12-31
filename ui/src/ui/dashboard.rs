@@ -1,13 +1,21 @@
-//! Dashboard: connection state, traffic counters and leak protection.
+//! Dashboard: onboarding (when unconfigured), connection state, traffic and leak protection.
 
 use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 
 use adw::prelude::*;
 
-use crate::model::{format_bytes, format_duration, format_rate};
+use crate::model::{format_bytes, format_duration, format_rate, ConnectionState};
 use crate::ui::widgets::{self, PageShell};
 use crate::ui::{Ctx, Page};
+
+fn profile_from_index(idx: u32) -> &'static str {
+    match idx {
+        1 => "happ",
+        2 => "custom",
+        _ => "incy",
+    }
+}
 
 pub fn build(ctx: Ctx) -> Page {
     let shell = PageShell::new(
@@ -23,14 +31,188 @@ pub fn build(ctx: Ctx) -> Page {
         let slot = reload_slot.clone();
         let ctx = ctx.clone();
         retry.connect_clicked(move |_| {
+            let ctx_err = ctx.clone();
+            if crate::service::in_flatpak() {
+                if let Err(msg) = crate::service::start_service() {
+                    ctx_err.notify(msg);
+                }
+                return;
+            }
             ctx.notify("Запускаю vpn-split.service…");
-            std::thread::spawn(|| {
-                let _ = crate::service::start_service();
+            let (tx, rx) = async_channel::bounded::<Result<(), String>>(1);
+            std::thread::spawn(move || {
+                let _ = tx.send_blocking(crate::service::start_service());
             });
             let slot = slot.clone();
-            gtk::glib::timeout_add_seconds_local_once(3, move || {
-                if let Some(reload) = slot.borrow().clone() {
-                    reload();
+            gtk::glib::MainContext::default().spawn_local(async move {
+                if let Ok(Err(msg)) = rx.recv().await {
+                    ctx_err.notify(msg);
+                }
+                gtk::glib::timeout_add_seconds_local_once(2, move || {
+                    if let Some(reload) = slot.borrow().clone() {
+                        reload();
+                    }
+                });
+            });
+        });
+    }
+
+    // Onboarding card (visible only when daemon is Unconfigured) -----------
+    let onboarding_group = widgets::group(
+        "Добро пожаловать в VPN Split",
+        "Вставьте ссылку на подписку (http/https), одиночный ключ (vless://, hy2://, trojan://, ss://, vmess://) или Clash YAML.",
+    );
+    let onboard_input = adw::EntryRow::builder()
+        .title("Ссылка на подписку или ключ")
+        .build();
+    onboarding_group.add(&onboard_input);
+
+    let onboard_adv = adw::ExpanderRow::builder()
+        .title("Дополнительно")
+        .subtitle("HWID и профиль заголовков (Incy / Happ / Custom)")
+        .build();
+    let onboard_hwid = adw::EntryRow::builder()
+        .title("HWID (необязательно)")
+        .build();
+    let onboard_profile = adw::ComboRow::builder()
+        .title("Профиль заголовков")
+        .subtitle("Для совместимости с провайдерами подписки")
+        .build();
+    onboard_profile.set_model(Some(&gtk::StringList::new(&["Incy", "Happ", "Custom"])));
+    let onboard_ua = adw::EntryRow::builder()
+        .title("Свой User-Agent (для Custom)")
+        .build();
+    onboard_adv.add_row(&onboard_hwid);
+    onboard_adv.add_row(&onboard_profile);
+    onboard_adv.add_row(&onboard_ua);
+    onboarding_group.add(&onboard_adv);
+
+    let onboard_status = adw::ActionRow::builder()
+        .title("Статус проверки")
+        .subtitle("Нажмите «Проверить» или сразу «Подключить».")
+        .build();
+    onboarding_group.add(&onboard_status);
+
+    let onboard_buttons = gtk::Box::new(gtk::Orientation::Horizontal, 8);
+    onboard_buttons.set_halign(gtk::Align::End);
+    onboard_buttons.set_margin_top(6);
+    onboard_buttons.set_margin_bottom(6);
+    onboard_buttons.set_margin_end(6);
+    let onboard_check_btn = widgets::text_button("Проверить");
+    let onboard_apply_btn = widgets::text_button("Подключить");
+    onboard_apply_btn.add_css_class("suggested-action");
+    onboard_buttons.append(&onboard_check_btn);
+    onboard_buttons.append(&onboard_apply_btn);
+    let btn_row = gtk::ListBoxRow::new();
+    btn_row.set_activatable(false);
+    btn_row.set_child(Some(&onboard_buttons));
+    onboarding_group.add(&btn_row);
+    onboarding_group.set_visible(false);
+    shell.content.add(&onboarding_group);
+
+    // Wire onboarding Validate & Connect buttons
+    {
+        let ctx = ctx.clone();
+        let input_row = onboard_input.clone();
+        let hwid_row = onboard_hwid.clone();
+        let profile_row = onboard_profile.clone();
+        let ua_row = onboard_ua.clone();
+        let status_row = onboard_status.clone();
+        onboard_check_btn.connect_clicked(move |btn| {
+            let input = input_row.text().trim().to_string();
+            if input.is_empty() {
+                status_row.set_subtitle("Введите ссылку или ключ.");
+                return;
+            }
+            let hwid = hwid_row.text().trim().to_string();
+            let hwid_opt = (!hwid.is_empty()).then_some(hwid);
+            let profile = profile_from_index(profile_row.selected()).to_string();
+            let ua = ua_row.text().trim().to_string();
+            let ua_opt = (!ua.is_empty()).then_some(ua);
+            btn.set_sensitive(false);
+            status_row.set_subtitle("Проверяю…");
+            let btn = btn.clone();
+            let status_row = status_row.clone();
+            let client = ctx.client.clone();
+            gtk::glib::MainContext::default().spawn_local(async move {
+                let res = client
+                    .validate_subscription(
+                        &input,
+                        hwid_opt.as_deref(),
+                        Some(&profile),
+                        ua_opt.as_deref(),
+                    )
+                    .await;
+                btn.set_sensitive(true);
+                match res {
+                    Ok(preview) => {
+                        let protos = preview.protocols.join(", ");
+                        let quota = if preview.total_bytes > 0 {
+                            format!(
+                                ", квота {} / {}",
+                                format_bytes(preview.used_bytes),
+                                format_bytes(preview.total_bytes)
+                            )
+                        } else {
+                            String::new()
+                        };
+                        status_row.set_subtitle(&format!(
+                            "OK: {} серв. ({protos}){quota}",
+                            preview.server_count
+                        ));
+                    }
+                    Err(err) => {
+                        status_row.set_subtitle(&format!("Ошибка: {}", err.message));
+                    }
+                }
+            });
+        });
+    }
+    {
+        let ctx = ctx.clone();
+        let input_row = onboard_input.clone();
+        let hwid_row = onboard_hwid.clone();
+        let profile_row = onboard_profile.clone();
+        let ua_row = onboard_ua.clone();
+        let status_row = onboard_status.clone();
+        let reload_slot = reload_slot.clone();
+        onboard_apply_btn.connect_clicked(move |btn| {
+            let input = input_row.text().trim().to_string();
+            if input.is_empty() {
+                status_row.set_subtitle("Введите ссылку или ключ.");
+                return;
+            }
+            let hwid = hwid_row.text().trim().to_string();
+            let hwid_opt = (!hwid.is_empty()).then_some(hwid);
+            let profile = profile_from_index(profile_row.selected()).to_string();
+            let ua = ua_row.text().trim().to_string();
+            let ua_opt = (!ua.is_empty()).then_some(ua);
+            btn.set_sensitive(false);
+            status_row.set_subtitle("Сохраняю и запускаю ядро…");
+            let btn = btn.clone();
+            let status_row = status_row.clone();
+            let ctx = ctx.clone();
+            let reload = widgets::reload_handle(&reload_slot);
+            gtk::glib::MainContext::default().spawn_local(async move {
+                let res = ctx
+                    .client
+                    .set_subscription(
+                        &input,
+                        hwid_opt.as_deref(),
+                        Some(&profile),
+                        ua_opt.as_deref(),
+                    )
+                    .await;
+                btn.set_sensitive(true);
+                match res {
+                    Ok(preview) => {
+                        ctx.notify(format!("Готово: {} серверов загружено", preview.server_count));
+                        reload();
+                    }
+                    Err(err) => {
+                        status_row.set_subtitle(&format!("Ошибка: {}", err.message));
+                        ctx.notify(format!("Не удалось: {}", err.message));
+                    }
                 }
             });
         });
@@ -70,6 +252,11 @@ pub fn build(ctx: Ctx) -> Page {
         "Подключение",
         "Туннелем управляет vpnsplitd. Это окно общается только с его управляющим сокетом.",
     );
+    let reload_core_btn = widgets::text_button("Перезагрузить ядро");
+    reload_core_btn.set_tooltip_text(Some(
+        "Пересобрать конфиг mihomo и мгновенно применить новые приложения и правила",
+    ));
+    connection_group.set_header_suffix(Some(&reload_core_btn));
     connection_group.add(&hero_row);
 
     let switch = adw::SwitchRow::builder()
@@ -82,8 +269,31 @@ pub fn build(ctx: Ctx) -> Page {
     connection_group.add(&mode_row);
     shell.content.add(&connection_group);
 
+    {
+        let ctx = ctx.clone();
+        let reload_slot = reload_slot.clone();
+        reload_core_btn.connect_clicked(move |btn| {
+            btn.set_sensitive(false);
+            let btn = btn.clone();
+            let ctx = ctx.clone();
+            let reload = widgets::reload_handle(&reload_slot);
+            gtk::glib::MainContext::default().spawn_local(async move {
+                let res = ctx.client.reload_core().await;
+                btn.set_sensitive(true);
+                match res {
+                    Ok(()) => {
+                        ctx.notify("Ядро mihomo перезагружено");
+                        reload();
+                    }
+                    Err(err) => ctx.notify(format!("Не удалось: {err}")),
+                }
+            });
+        });
+    }
+
     // Traffic group --------------------------------------------------------
-    let traffic_group = widgets::group("Трафик", "Счётчики сбрасываются при переподключении туннеля.");
+    let traffic_group =
+        widgets::group("Трафик", "Счётчики сбрасываются при переподключении туннеля.");
     let (down_row, down_value) = widgets::value_row("Загрузка");
     let (up_row, up_value) = widgets::value_row("Отдача");
     let (server_row, server_value) = widgets::value_row("Активный сервер");
@@ -107,19 +317,19 @@ pub fn build(ctx: Ctx) -> Page {
     );
     let ipv6_row = adw::ActionRow::builder()
         .title("IPv6")
-        .subtitle("Блокируется, пока туннель включён")
+        .subtitle("Блокируется через nftables, пока туннель включён")
         .build();
     let ipv6_value = widgets::pill("Заблокирован", "pill-good");
     ipv6_row.add_suffix(&ipv6_value);
-    let failopen_row = adw::ActionRow::builder()
-        .title("Открытый при сбое")
-        .subtitle("Всегда включён: при падении туннеля трафик не блокируется")
+    let nft_warn_row = adw::ActionRow::builder()
+        .title("nftables не найден")
+        .subtitle("Установите пакет nftables, чтобы работала блокировка IPv6.")
         .build();
-    let failopen_value = widgets::pill("Выключен", "pill-good");
-    failopen_row.add_suffix(&failopen_value);
+    nft_warn_row.add_prefix(&gtk::Image::from_icon_name("dialog-warning-symbolic"));
+    nft_warn_row.set_visible(false);
     let (daemon_row, daemon_value) = widgets::value_row("Демон");
     protection_group.add(&ipv6_row);
-    protection_group.add(&failopen_row);
+    protection_group.add(&nft_warn_row);
     protection_group.add(&daemon_row);
     shell.content.add(&protection_group);
 
@@ -179,6 +389,10 @@ pub fn build(ctx: Ctx) -> Page {
     let reload: Rc<dyn Fn()> = {
         let ctx = ctx.clone();
         let shell = shell.clone();
+        let onboarding_group = onboarding_group.clone();
+        let connection_group = connection_group.clone();
+        let traffic_group = traffic_group.clone();
+        let reload_core_btn = reload_core_btn.clone();
         let hero_icon = hero_icon.clone();
         let hero_title = hero_title.clone();
         let hero_subtitle = hero_subtitle.clone();
@@ -191,7 +405,7 @@ pub fn build(ctx: Ctx) -> Page {
         let tunnel_value = tunnel_value.clone();
         let uptime_value = uptime_value.clone();
         let ipv6_value = ipv6_value.clone();
-        let failopen_value = failopen_value.clone();
+        let nft_warn_row = nft_warn_row.clone();
         let daemon_value = daemon_value.clone();
         let suppress = suppress.clone();
         let reload_slot = reload_slot.clone();
@@ -200,6 +414,10 @@ pub fn build(ctx: Ctx) -> Page {
             shell.loading();
             let client = ctx.client.clone();
             let shell = shell.clone();
+            let onboarding_group = onboarding_group.clone();
+            let connection_group = connection_group.clone();
+            let traffic_group = traffic_group.clone();
+            let reload_core_btn = reload_core_btn.clone();
             let hero_icon = hero_icon.clone();
             let hero_title = hero_title.clone();
             let hero_subtitle = hero_subtitle.clone();
@@ -212,7 +430,7 @@ pub fn build(ctx: Ctx) -> Page {
             let tunnel_value = tunnel_value.clone();
             let uptime_value = uptime_value.clone();
             let ipv6_value = ipv6_value.clone();
-            let failopen_value = failopen_value.clone();
+            let nft_warn_row = nft_warn_row.clone();
             let daemon_value = daemon_value.clone();
             let suppress = suppress.clone();
             let reload_slot = reload_slot.clone();
@@ -220,6 +438,13 @@ pub fn build(ctx: Ctx) -> Page {
             gtk::glib::MainContext::default().spawn_local(async move {
                 match client.status().await {
                     Ok(status) => {
+                        let unconfigured =
+                            status.connection == ConnectionState::Unconfigured || !status.configured;
+                        onboarding_group.set_visible(unconfigured);
+                        connection_group.set_visible(!unconfigured);
+                        traffic_group.set_visible(!unconfigured);
+                        reload_core_btn.set_sensitive(!unconfigured);
+
                         hero_icon.set_icon_name(Some(if status.connection.is_connected() {
                             "network-vpn-symbolic"
                         } else {
@@ -230,7 +455,7 @@ pub fn build(ctx: Ctx) -> Page {
 
                         suppress.set(true);
                         switch.set_active(status.connection.is_connected());
-                        switch.set_sensitive(!status.connection.is_busy());
+                        switch.set_sensitive(!status.connection.is_busy() && !unconfigured);
                         suppress.set(false);
 
                         mode_value.set_text(status.preset.label());
@@ -264,21 +489,23 @@ pub fn build(ctx: Ctx) -> Page {
                                 .map(format_duration)
                                 .unwrap_or_else(|| "не запущен".to_string()),
                         );
-                        if status.ipv6_blocked {
+                        if status.ipv6_blocked && status.nft_available {
                             widgets::set_pill(&ipv6_value, "Заблокирован", "pill-good");
+                        } else if status.ipv6_blocked && !status.nft_available {
+                            widgets::set_pill(&ipv6_value, "Нет nft", "pill-bad");
                         } else {
                             widgets::set_pill(&ipv6_value, "Разрешён", "pill-warn");
                         }
-                        if status.fail_open {
-                            widgets::set_pill(&failopen_value, "Включён", "pill-warn");
-                        } else {
-                            widgets::set_pill(&failopen_value, "Выключен", "pill-good");
-                        }
+                        nft_warn_row.set_visible(status.ipv6_blocked && !status.nft_available);
                         daemon_value.set_text(
                             status
                                 .daemon_version
                                 .as_deref()
-                                .unwrap_or("версия неизвестна"),
+                                .unwrap_or(if unconfigured {
+                                    "ожидает подписку"
+                                } else {
+                                    "версия неизвестна"
+                                }),
                         );
 
                         if let Some(error) = &status.last_error {

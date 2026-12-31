@@ -105,6 +105,30 @@ impl MihomoApi {
         self.put(&format!("/providers/proxies/{name}"))
     }
 
+    /// Close all active connections so rule/app changes take effect immediately.
+    pub fn close_all_connections(&self) -> Result<(), ApiError> {
+        let request = self
+            .agent
+            .request("DELETE", &self.url("/connections"))
+            .set("Authorization", &format!("Bearer {}", self.secret));
+        request.call().map_err(|e| ApiError::Http(e.to_string()))?;
+        Ok(())
+    }
+
+    /// Reload mihomo from the given config path (`PUT /configs?force=true`).
+    pub fn reload_config(&self, config_path: &std::path::Path) -> Result<(), ApiError> {
+        let body = serde_json::json!({ "path": config_path.display().to_string() }).to_string();
+        let request = self
+            .agent
+            .request("PUT", &self.url("/configs?force=true"))
+            .set("Authorization", &format!("Bearer {}", self.secret))
+            .set("Content-Type", "application/json");
+        request
+            .send_string(&body)
+            .map_err(|e| ApiError::Http(e.to_string()))?;
+        Ok(())
+    }
+
     /// Switch the whole core between `rule` and `direct` without stopping
     /// TUN. Used by the UI connect/disconnect toggle.
     pub fn set_mode(&self, mode: &str) -> Result<(), ApiError> {
@@ -195,8 +219,9 @@ impl MihomoDnsResolver {
 
 impl ureq::Resolver for MihomoDnsResolver {
     fn resolve(&self, netloc: &str) -> std::io::Result<Vec<std::net::SocketAddr>> {
-        let (host, port) = split_netloc(netloc)
-            .ok_or_else(|| std::io::Error::new(std::io::ErrorKind::InvalidInput, "invalid netloc"))?;
+        let (host, port) = split_netloc(netloc).ok_or_else(|| {
+            std::io::Error::new(std::io::ErrorKind::InvalidInput, "invalid netloc")
+        })?;
         let ips = self
             .api
             .dns_lookup(&host)

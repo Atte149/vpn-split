@@ -4,9 +4,7 @@
 use std::path::PathBuf;
 
 use vpnsplit_core::mihomo::{build_config, write_all, MihomoPaths};
-use vpnsplit_core::model::{
-    ModeSettings, Protocol, RuntimeConfig, Security, Server, Transport,
-};
+use vpnsplit_core::model::{ModeSettings, Protocol, RuntimeConfig, Security, Server, Transport};
 
 fn main() -> anyhow::Result<()> {
     let home = std::env::args()
@@ -33,16 +31,26 @@ fn main() -> anyhow::Result<()> {
         xhttp: None,
         udp: true,
         fragment: None,
+        cipher: None,
+        alter_id: None,
+        ws_path: None,
+        ws_host: None,
+        grpc_service: None,
+        skip_cert_verify: false,
     };
 
-    let mut mode = ModeSettings::default();
-    mode.ru_direct = std::env::var("VPNSPLIT_RU_DIRECT").is_ok();
-    let mut runtime = RuntimeConfig::default();
-    runtime.geodata_mode = std::env::var("VPNSPLIT_GEODATA").is_ok();
-    runtime.api_secret = "dev-secret".into();
+    let mode = ModeSettings {
+        ru_direct: std::env::var("VPNSPLIT_RU_DIRECT").is_ok(),
+        ..ModeSettings::default()
+    };
+    let runtime = RuntimeConfig {
+        geodata_mode: std::env::var("VPNSPLIT_GEODATA").is_ok(),
+        api_secret: "dev-secret".into(),
+        ..RuntimeConfig::default()
+    };
 
-    let config = build_config(&[server.clone()], &[], &[], &mode, &runtime)?;
-    write_all(&paths, &config, &[server], &[], &[])?;
+    let config = build_config(std::slice::from_ref(&server), &[], &[], &mode, &runtime)?;
+    write_all(&paths, &config, std::slice::from_ref(&server), &[], &[])?;
     println!("{}", paths.config.display());
     println!("{}", paths.servers.display());
     Ok(())

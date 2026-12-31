@@ -1,186 +1,153 @@
 <div align="center">
 
-**Русский** | [English](README.md)
+[English](README.md) | **Русский**
 
 <br/>
 
 # vpn-split
 
-**Системное раздельное туннелирование на `mihomo` для Linux — Rust-демон, CLI и клиент на GTK4/Libadwaita.**
+**Системное раздельное туннелирование на `mihomo` для Linux — Rust-демон, CLI и GTK4/Libadwaita клиент.**
 
 [![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
+[![CI](https://github.com/Atte149/vpn-split/actions/workflows/ci.yml/badge.svg)](https://github.com/Atte149/vpn-split/actions/workflows/ci.yml)
 [![Rust](https://img.shields.io/badge/Rust-Workspace-DEA584.svg)](https://www.rust-lang.org/)
 [![GTK4](https://img.shields.io/badge/GTK4-Libadwaita-4A86CF.svg)](https://gtk.org/)
 [![mihomo](https://img.shields.io/badge/core-mihomo%20TUN-2B7A78.svg)](https://wiki.metacubex.one/)
 
 </div>
 
-Направляет выбранные приложения (включая Flatpak и AppImage) и домены через VPN-туннель
-(`vpnsplit0` TUN), оставляя всё остальное — вместе с RU-геосайтами и LAN-диапазонами —
-на прямом подключении.
+Направляет выбранные десктоп-приложения (включая Flatpak и AppImage) и домены через
+VPN-туннель (`vpnsplit0` TUN), оставляя остальной трафик — плюс RU-домены и LAN — напрямую.
 
 ## Возможности
 
-- **Системный демон (`vpnsplitd`) + socket activation** — поднимается по требованию через
-  `vpn-split.socket` при запуске GUI или `vpnctl`; управляет процессом `mihomo`, обновляет
-  подписки (`vless://` TCP/TLS/REALITY/xhttp, `hysteria2://`) и горячо перезагружает
-  rule-providers без обрыва туннеля.
-- **Самообучение доменов (Learning v2)** — учит только домены (никогда голые IP) через
-  mihomo `/connections`, проверяет маршрут пробником до сохранения в SQLite, не
-  перезаписывает ручные правила и защищает от флаппинга.
-- **Мониторинг и failover серверов** — каждые 12 с проверяет выбранный вручную сервер и
-  при серии отказов переключается на самый быстрый живой узел с уведомлением в трее.
-- **Клиент GTK4 / Libadwaita + трей (SNI)** — интерфейс на русском: Обзор, Приложения
-  (поиск по `.desktop` со значками Flatpak/System/User), Домены, Обучение, Серверы,
-  Маршруты, Журнал и Настройки.
-- **CLI (`vpnctl`)** — `status`, `why`, `apps`, `domains`, `learned`, `pin`, `unpin`,
-  `connect`, `disconnect`, `logs`, `sub fetch`.
-- **Инварианты безопасности** — LAN-диапазоны идут напрямую, IPv6 блокируется на время
-  работы туннеля, а заданные direct-эндпоинты (`#DIRECT` DoH) работают в обход прокси.
+- **Установка, обновление и удаление одной командой** — ставит `vpnsplitd`, `vpnctl`,
+  проверенную версию `mihomo`, `geoip.dat`/`geosite.dat`, systemd-юниты, кросс-дистрибутивную
+  группу `vpnsplit` (+ `setfacl` для работы без перелогина) и Flatpak UI.
+- **Работа без подписки (`unconfigured`) + hot-reload** — демон запускается сразу,
+  держит `/run/vpn-split/control.sock` открытым, а подписка или ключ вставляются прямо
+  в UI с мгновенным hot-reload ядра `mihomo` (без `systemctl restart`).
+- **Протоколы и форматы** — `vless://` (TCP/TLS/REALITY/xhttp/WS/gRPC), `hysteria2://` /
+  `hy2://`, `trojan://`, `ss://` (SIP002 и legacy), `vmess://`, списки ключей, base64 и
+  **Clash/Mihomo YAML**.
+- **Совместимые заголовки Incy / Happ / Custom** + управление HWID прямо в UI.
+- **Автообновление GeoData** — фоновое и ручное атомарное обновление `geoip.dat` и
+  `geosite.dat` для правила `ru_direct`.
+- **Обучение v2 по доменам** — учится по сбоям доменов из `/connections`, проверяет
+  маршрут пробой перед записью в SQLite, не перезаписывает ручные правила.
+- **Автопереключение (failover)** — следит за активным сервером и при сбоях переключается
+  на лучший живой с уведомлением в трее.
+- **GTK4 / Libadwaita клиент + трей** — экран первого запуска, кнопка «Перезагрузить ядро»,
+  «Пинг всех» и поиск серверов, автозапуск в трей (`--minimized`), экспорт/импорт правил
+  в JSON и копирование обезличенной диагностики.
+- **CLI (`vpnctl`)** — `status`, `reload`, `why`, `apps`, `domains`, `learned`, `pin`,
+  `unpin`, `connect`, `disconnect`, `logs`, `sub fetch|validate|set|clear`,
+  `geodata update`, `diagnostics`.
 
 ## Скриншоты
 
 <div align="center">
-<img src="ui-prototype/shots/dashboard.png" alt="Обзор" width="49%"/>
-<img src="ui-prototype/shots/apps.png" alt="Приложения" width="49%"/>
+<img src="ui/shots/dashboard.png" alt="Обзор" width="49%"/>
+<img src="ui/shots/apps.png" alt="Приложения" width="49%"/>
 <br/>
-<img src="ui-prototype/shots/servers.png" alt="Серверы и квота" width="49%"/>
-<img src="ui-prototype/shots/routes.png" alt="Маршруты и защита от утечек" width="49%"/>
+<img src="ui/shots/servers.png" alt="Серверы и квота" width="49%"/>
+<img src="ui/shots/routes.png" alt="Маршруты и защита от утечек" width="49%"/>
 </div>
 
 ## Установка
 
-### 1. Что нужно
+### Одной командой (рекомендуется)
 
-- Linux с `systemd`.
-- Бинарник `mihomo` (путь передаётся установщику).
-- Опционально `geoip.dat` / `geosite.dat` в `data/geodata/`.
-- Для клиента: Flatpak (рекомендуется) или зависимости сборки GTK4 для нативной сборки.
+```bash
+curl -fsSL https://raw.githubusercontent.com/Atte149/vpn-split/main/packaging/install.sh | sudo bash
+```
 
-### 2. Установка демона
+Обновление (сохраняет `/etc/vpn-split/config.toml` и базу правил):
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/Atte149/vpn-split/main/packaging/install.sh | sudo bash -s -- --upgrade
+```
+
+Удаление (с `--purge` также удаляет `/etc/vpn-split` и `/var/lib/vpn-split`):
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/Atte149/vpn-split/main/packaging/install.sh | sudo bash -s -- --uninstall
+```
+
+### Из исходников
 
 ```bash
 git clone https://github.com/Atte149/vpn-split.git
 cd vpn-split
-
-sudo MIHOMO_BIN=/path/to/mihomo ./packaging/install.sh
-sudoedit /etc/vpn-split/config.toml
+cargo build --release
+sudo ./packaging/install.sh --local
 ```
 
-Впишите URL подписки в `/etc/vpn-split/config.toml`:
-
-```toml
-subscription_url = "https://provider.example/sub/..."
-# hwid = "..."          # опционально, если провайдер привязывает подписку к устройству
-```
-
-Запустите демон и проверьте, что он жив:
+Сборка Flatpak UI:
 
 ```bash
-sudo systemctl enable --now vpn-split.service
+FORCE_BUILD=1 ./packaging/flatpak/build-flatpak.sh
+flatpak install --user dist/vpn-split-ui.flatpak
+flatpak run io.github.vpnsplit.VpnSplit
+```
+
+## Первый запуск
+
+1. Откройте **VPN Split** из меню приложений.
+2. Вставьте ссылку на подписку (`https://...`), одиночный ключ (`vless://`, `hy2://`,
+   `trojan://`, `ss://`, `vmess://`) или Clash YAML в карточку приветствия.
+3. При необходимости раскройте **Дополнительно**, чтобы указать **HWID** или выбрать
+   профиль заголовков (**Incy** / **Happ** / **Custom**).
+4. Нажмите **Проверить**, чтобы увидеть число серверов и квоту, затем **Подключить**.
+
+То же самое через CLI:
+
+```bash
+vpnctl sub validate "https://provider.example/sub/..." --profile happ
+vpnctl sub set "https://provider.example/sub/..." --profile happ
+vpnctl reload
 vpnctl status
 ```
-
-`install.sh` ставит `vpnsplitd`, `vpnctl`, systemd-юниты и включает
-`vpn-split.socket` (запуск по требованию при первом обращении UI или `vpnctl`).
-`vpn-split.service` нужен только для автозапуска туннеля при старте системы.
-
-### 3. Установка клиента
-
-**Flatpak (рекомендуется):**
-
-```bash
-# скачайте свежий vpn-split-ui-<version>.flatpak из GitHub Releases
-flatpak install --user vpn-split-ui-<version>.flatpak
-flatpak run io.github.vpnsplit.UiPrototype
-```
-
-Flatpak — это **только GUI**. Демон должен быть установлен на хосте (шаг 2);
-клиент общается с ним через `/run/vpn-split/control.sock`.
-
-**Нативная сборка:**
-
-```bash
-podman build -t vpn-split-ui-builder:latest -f ui-prototype/Containerfile.dev .
-podman run --rm --security-opt label=disable \
-  -v "$PWD/ui-prototype":/work \
-  -v "$HOME/.cargo":/cargo -v "$HOME/.rustup":/rustup \
-  -e CARGO_HOME=/cargo -e RUSTUP_HOME=/rustup \
-  -e PATH=/cargo/bin:/usr/local/bin:/usr/bin:/bin \
-  -w /work vpn-split-ui-builder:latest cargo build --release
-cd ui-prototype && ./install-ui.sh
-```
-
-### 4. Первый запуск
-
-Откройте **vpn-split** из меню приложений. На экране **Обзор** должно быть видно состояние
-демона. Если написано, что управляющий сокет не отвечает, проверьте:
-
-```bash
-systemctl status vpn-split.socket
-vpnctl status
-```
-
-## Как пользоваться
-
-1. **Серверы** — нажмите **Обновить подписку**. Демон скачает подписку и покажет доступные
-   серверы, израсходованный трафик и срок действия. Выберите сервер.
-2. **Приложения** — добавьте приложения, чей трафик должен идти через туннель
-   (поддерживаются Flatpak, системные и пользовательские `.desktop`). Остальное останется
-   напрямую.
-3. **Домены** — добавьте домены, которые должны идти через туннель; **Маршруты** показывают
-   политику маршрутизации и защиту от утечек.
-4. **Обзор** — включите **Туннель** и смотрите активный сервер, задержку, трафик и uptime.
-5. **Обучение** — автообучение доменов; **Журнал** — события демона;
-   **Настройки** — режим, блокировка IPv6 и failover серверов.
-
-### Подписка
-
-- URL подписки хранится только в `/etc/vpn-split/config.toml`; интерфейс его не показывает.
-- После изменения `subscription_url` перезапустите демон:
-
-  ```bash
-  sudo systemctl restart vpn-split.service
-  ```
-
-- Квота и срок действия берутся из заголовка `subscription-userinfo`, который отдаёт провайдер.
-- Если провайдер привязывает подписку к устройству, задайте `hwid` в том же конфиге.
 
 ## Конфигурация
 
-Шаблон конфига — [`data/config.toml.example`](data/config.toml.example)
-(ставится в `/etc/vpn-split/config.toml`, права `0600`):
+Шаблон лежит в [`data/config.toml.example`](data/config.toml.example) (ставится в
+`/etc/vpn-split/config.toml`, права `0600`):
 
-| Параметр | Назначение |
+| Ключ | Назначение |
 |---|---|
-| `subscription_url` | URL подписки провайдера (секрет) |
+| `subscription_url` | ссылка на подписку (редактируется из UI/CLI) |
+| `subscription_profile` | профиль заголовков: `incy` / `happ` / `custom` |
+| `subscription_user_agent` | свой User-Agent (для `custom`) |
+| `hwid` | опциональный HWID (иначе генерируется UUID в `/var/lib/vpn-split/device_id`) |
 | `app_scope` | `include` / `exclude` / `all` |
 | `default_route` | `proxy` или `direct` |
-| `ru_direct` | пускать RU-геосайты напрямую |
-| `learning` | `off` / `normal` / `aggressive` (автообучение доменов) |
-| `ipv6_block` | блокировать внешний IPv6 при активном туннеле |
-| `server_failover` | автопереключение сервера при отказах |
+| `ru_direct` | отправлять RU geosite/geoip напрямую |
+| `geodata_auto_update` | автообновление `geoip.dat` и `geosite.dat` |
+| `geodata_update_hours` | интервал обновления в часах (по умолчанию `168`) |
+| `learning` | `off` / `normal` / `aggressive` |
+| `ipv6_block` | блокировка внешнего IPv6 через `nftables` |
+| `server_failover` | автопереключение при сбоях активного сервера |
 
 ## Архитектура
 
 ```text
 vpn-split/
 ├── crates/
-│   ├── core/          # парсер подписки, генератор конфига mihomo, правила, модели SQLite
-│   ├── daemon/        # vpnsplitd: супервизор mihomo, Learning v2, health failover, сокет
+│   ├── core/          # парсер URI и Clash YAML, профили заголовков, конфиг mihomo, SQLite
+│   ├── daemon/        # vpnsplitd: idle/reload supervisor, learning v2, geodata updater, IPC
 │   └── cli/           # CLI-клиент vpnctl
-├── ui-prototype/      # GTK4 / Libadwaita клиент + трей StatusNotifierItem
+├── ui/                # GTK4 / Libadwaita клиент + трей StatusNotifierItem
 ├── data/              # config.toml.example, systemd-юниты, NetworkManager dispatcher
-├── packaging/         # install.sh, Containerfile
+├── packaging/         # универсальный install.sh, сборщик Flatpak, Containerfile
 └── docs/              # architecture, control-api, mihomo-recon
 ```
 
 ## Документация
 
-- [`docs/architecture.md`](docs/architecture.md) — модули, потоки данных, политика обучения, безопасность
+- [`docs/architecture.md`](docs/architecture.md) — модули, поток данных, обучение, безопасность
 - [`docs/control-api.md`](docs/control-api.md) — протокол управляющего Unix-сокета
-- [`docs/mihomo-recon.md`](docs/mihomo-recon.md) — форматы API/логов/соединений `mihomo`
-- [`ui-prototype/docs/ui-prototype.md`](ui-prototype/docs/ui-prototype.md) — контракт и экраны клиента
+- [`docs/mihomo-recon.md`](docs/mihomo-recon.md) — особенности API/логов `mihomo`
 
 ## Лицензия
 

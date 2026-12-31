@@ -1,0 +1,60 @@
+name: CI
+
+on:
+  push:
+    branches: ["main"]
+  pull_request:
+
+jobs:
+  rust:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Check formatting
+        run: cargo fmt --check
+
+      - name: Clippy
+        run: cargo clippy --workspace --all-targets -- -D warnings
+
+      - name: Test workspace
+        run: cargo test --workspace
+
+  ui:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install podman
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y podman
+
+      - name: Build and test UI in container
+        run: |
+          podman build --jobs 2 --memory 6g -t vpn-split-ui-builder:latest \
+            -f ui/Containerfile.dev .
+          mkdir -p "$HOME/.cargo"
+          podman run --rm --security-opt label=disable \
+            -v "$PWD/ui:/work" \
+            -v "$HOME/.cargo:/cargo" \
+            -e CARGO_HOME=/cargo \
+            -e CARGO_BUILD_JOBS=4 \
+            -w /work vpn-split-ui-builder:latest \
+            bash -lc "cargo test --locked && cargo check --all-targets"
+
+  shellcheck:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Syntax check and shellcheck
+        run: |
+          bash -n packaging/install.sh packaging/flatpak/build-flatpak.sh ui/install-ui.sh
+          shellcheck -S warning packaging/install.sh packaging/flatpak/build-flatpak.sh ui/install-ui.sh

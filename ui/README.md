@@ -72,8 +72,8 @@ Environment variables:
 The script installs:
 
 - `~/.local/bin/vpn-split-ui`
-- `~/.local/share/applications/io.github.vpnsplit.UiPrototype.desktop`
-- `~/.local/share/icons/hicolor/scalable/apps/io.github.vpnsplit.UiPrototype.svg`
+- `~/.local/share/applications/io.github.vpnsplit.VpnSplit.desktop`
+- `~/.local/share/icons/hicolor/scalable/apps/io.github.vpnsplit.VpnSplit.svg`
 
 ## Headless smoke test
 

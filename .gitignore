@@ -5,5 +5,7 @@
 /data/geodata/*.metadb
 *.log
 __pycache__/
-
+*.pyc
+/dist/
+/ui/target
 /ui-prototype/target

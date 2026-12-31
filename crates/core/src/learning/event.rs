@@ -134,13 +134,18 @@ pub fn classify_error(error: &str, endpoints: &[ServerEndpoint]) -> ErrorClass {
     }
     if lower.contains("timeout") || lower.contains("i/o timeout") || lower.contains("deadline") {
         ErrorClass::Timeout
-    } else if lower.contains("connection refused") || lower.contains("connect: connection refused") {
+    } else if lower.contains("connection refused") || lower.contains("connect: connection refused")
+    {
         ErrorClass::Refused
     } else if lower.contains("reset by peer") || lower.contains("eof") {
         ErrorClass::Reset
-    } else if lower.contains("tls") || lower.contains("certificate") || lower.contains("handshake") {
+    } else if lower.contains("tls") || lower.contains("certificate") || lower.contains("handshake")
+    {
         ErrorClass::Tls
-    } else if lower.contains("no such host") || lower.contains("dns") || lower.contains("name resolution") {
+    } else if lower.contains("no such host")
+        || lower.contains("dns")
+        || lower.contains("name resolution")
+    {
         ErrorClass::Dns
     } else {
         ErrorClass::Other
@@ -152,7 +157,8 @@ mod tests {
     use super::*;
 
     const FAIL: &str = r#"[TCP] dial dead (match Domain/example.com) 127.0.0.1:38120(curl, uid=1000) --> example.com:443 error: 127.0.0.1:1 connect error: dial tcp 127.0.0.1:1: connect: connection refused"#;
-    const OK: &str = r#"[TCP] 127.0.0.1:57424(curl, uid=1000) --> ifconfig.me:443 match Match using srv-01"#;
+    const OK: &str =
+        r#"[TCP] 127.0.0.1:57424(curl, uid=1000) --> ifconfig.me:443 match Match using srv-01"#;
     const WRAPPED: &str = r#"time="2026-11-09T22:35:12+03:00" level=info msg="[TCP] 127.0.0.1:57424(curl, uid=1000) --> ifconfig.me:443 match Match using srv-01""#;
 
     #[test]
