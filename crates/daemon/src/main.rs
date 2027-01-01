@@ -256,12 +256,14 @@ async fn main() -> anyhow::Result<()> {
         shutdown_rx.clone(),
     ));
 
+    let shared_endpoints = Arc::new(Mutex::new(endpoints));
     let learning_ctx = LearningContext {
         store: store.clone(),
         policy: policy.clone(),
         api: api.clone(),
         paths: mihomo_paths.clone(),
-        endpoints,
+        endpoints: shared_endpoints.clone(),
+        probe_proxy_port: vpnsplit_core::mihomo::probe_proxy_port(config.mixed_port),
         last_error: last_error.clone(),
     };
     tokio::spawn(learning::run(learning_ctx, log_rx, shutdown_rx.clone()));
@@ -279,6 +281,7 @@ async fn main() -> anyhow::Result<()> {
         geodata_refresh,
         ipv6_guard,
         routing_guard,
+        endpoints: shared_endpoints,
         config_path: config_path.clone(),
         daemon_paths: paths.clone(),
         started_at: chrono::Utc::now().timestamp(),

@@ -115,6 +115,16 @@ impl MihomoApi {
         Ok(())
     }
 
+    /// Close a single active connection by ID (e.g. a stalled DPI connection).
+    pub fn close_connection(&self, id: &str) -> Result<(), ApiError> {
+        let request = self
+            .agent
+            .request("DELETE", &self.url(&format!("/connections/{id}")))
+            .set("Authorization", &format!("Bearer {}", self.secret));
+        request.call().map_err(|e| ApiError::Http(e.to_string()))?;
+        Ok(())
+    }
+
     /// Reload mihomo from the given config path (`PUT /configs?force=true`).
     pub fn reload_config(&self, config_path: &std::path::Path) -> Result<(), ApiError> {
         let body = serde_json::json!({ "path": config_path.display().to_string() }).to_string();

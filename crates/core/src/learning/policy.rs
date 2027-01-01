@@ -31,9 +31,9 @@ impl Default for PolicyConfig {
     fn default() -> Self {
         Self {
             mode: LearningMode::Normal,
-            normal_failure_threshold: 2,
+            normal_failure_threshold: 1,
             normal_window_secs: 5 * 60,
-            ru_failure_threshold: 3,
+            ru_failure_threshold: 2,
             ru_window_secs: 30 * 60,
             flap_threshold: 3,
             flap_window_secs: 24 * 60 * 60,
@@ -262,19 +262,21 @@ impl LearningPolicy {
                 return Action::None;
             }
         }
-        let target = if is_ru {
-            Route::Proxy
-        } else {
-            current.opposite()
-        };
-        if target == current {
-            return Action::None;
-        }
+        let target = current.opposite();
         state.last_probe_at = Some(now);
         Action::Probe {
             from: current,
             to: target,
         }
+    }
+
+    /// Suspect DPI/SNI block (stalled TLS ClientHello or instant RST).
+    /// Trigger an immediate paired probe respecting cooldown/pin/freeze guards.
+    pub fn on_dpi_suspect(&mut self, key: &str, current: Route, is_ru: bool, now: i64) -> Action {
+        if current != Route::Direct {
+            return Action::None;
+        }
+        self.on_failure(key, current, is_ru, ErrorClass::Tls, now)
     }
 
     /// Resolve a probe. The route is only persisted after a successful probe.
@@ -338,14 +340,26 @@ mod tests {
     }
 
     #[test]
-    fn normal_needs_two_failures() {
+    fn normal_triggers_probe_on_first_failure() {
         let mut policy = policy();
         assert_eq!(
             policy.on_failure("example.com", Route::Proxy, false, ErrorClass::Timeout, 0),
+            Action::Probe {
+                from: Route::Proxy,
+                to: Route::Direct
+            }
+        );
+    }
+
+    #[test]
+    fn ru_can_return_from_proxy_to_direct() {
+        let mut policy = policy();
+        assert_eq!(
+            policy.on_failure("bank.ru", Route::Proxy, true, ErrorClass::Timeout, 0),
             Action::None
         );
         assert_eq!(
-            policy.on_failure("example.com", Route::Proxy, false, ErrorClass::Timeout, 10),
+            policy.on_failure("bank.ru", Route::Proxy, true, ErrorClass::Timeout, 10),
             Action::Probe {
                 from: Route::Proxy,
                 to: Route::Direct
@@ -413,16 +427,14 @@ mod tests {
     fn two_failed_probes_freeze() {
         let mut policy = policy();
         policy.on_failure("example.com", Route::Proxy, false, ErrorClass::Refused, 0);
-        policy.on_failure("example.com", Route::Proxy, false, ErrorClass::Refused, 10);
-        policy.on_probe_result("example.com", Route::Proxy, Route::Direct, false, 20);
+        policy.on_probe_result("example.com", Route::Proxy, Route::Direct, false, 10);
         // cooldown is 60s in the default config
         policy.on_failure("example.com", Route::Proxy, false, ErrorClass::Refused, 100);
-        policy.on_failure("example.com", Route::Proxy, false, ErrorClass::Refused, 110);
         assert!(matches!(
-            policy.on_probe_result("example.com", Route::Proxy, Route::Direct, false, 120),
+            policy.on_probe_result("example.com", Route::Proxy, Route::Direct, false, 110),
             Action::Freeze { .. }
         ));
-        assert!(policy.is_frozen("example.com", 121));
+        assert!(policy.is_frozen("example.com", 111));
     }
 
     #[test]
@@ -465,7 +477,7 @@ mod tests {
     }
 
     #[test]
-    fn ru_needs_three_failures_in_window() {
+    fn ru_needs_two_failures_in_window() {
         let mut policy = policy();
         assert_eq!(
             policy.on_failure("yandex.ru", Route::Direct, true, ErrorClass::Timeout, 0),
@@ -473,10 +485,6 @@ mod tests {
         );
         assert_eq!(
             policy.on_failure("yandex.ru", Route::Direct, true, ErrorClass::Timeout, 10),
-            Action::None
-        );
-        assert_eq!(
-            policy.on_failure("yandex.ru", Route::Direct, true, ErrorClass::Timeout, 20),
             Action::Probe {
                 from: Route::Direct,
                 to: Route::Proxy
@@ -488,13 +496,6 @@ mod tests {
     fn ru_window_expires() {
         let mut policy = policy();
         policy.on_failure("yandex.ru", Route::Direct, true, ErrorClass::Timeout, 0);
-        policy.on_failure(
-            "yandex.ru",
-            Route::Direct,
-            true,
-            ErrorClass::Timeout,
-            10 * 60,
-        );
         assert_eq!(
             policy.on_failure(
                 "yandex.ru",

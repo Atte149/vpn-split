@@ -88,6 +88,8 @@ pub struct MihomoConfig {
     pub secret: String,
     pub profile: Profile,
     pub sniffer: SnifferConfig,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub listeners: Vec<ListenerConfig>,
     pub tun: TunConfig,
     pub dns: DnsConfig,
     #[serde(rename = "proxy-providers")]
@@ -99,6 +101,22 @@ pub struct MihomoConfig {
     pub rules: Vec<String>,
     #[serde(rename = "sub-rules")]
     pub sub_rules: BTreeMap<String, Vec<String>>,
+}
+
+#[derive(Debug, Serialize)]
+pub struct ListenerConfig {
+    pub name: String,
+    #[serde(rename = "type")]
+    pub kind: String,
+    pub port: u16,
+    pub listen: String,
+    pub proxy: String,
+}
+
+/// Dedicated local HTTP proxy port that always routes through the `proxy`
+/// group so daemon probes can reach the target host even before it is learned.
+pub fn probe_proxy_port(mixed_port: u16) -> u16 {
+    mixed_port.saturating_add(1)
 }
 
 #[derive(Debug, Serialize)]
@@ -270,7 +288,7 @@ pub fn build_config(
     }
 
     let vpn_apps = vpn_app_rules(mode);
-    let global_domains = global_domain_proxy_rules();
+    let global_domains = global_domain_proxy_rules(mode);
     let (rules, sub_rules) = match mode.app_scope {
         crate::model::AppScope::Include => {
             let mut rules = management_rules();
@@ -407,6 +425,13 @@ pub fn build_config(
             store_selected: true,
             store_fake_ip: true,
         },
+        listeners: vec![ListenerConfig {
+            name: "probe-proxy".into(),
+            kind: "http".into(),
+            port: probe_proxy_port(runtime.mixed_port),
+            listen: "127.0.0.1".into(),
+            proxy: "proxy".into(),
+        }],
         sniffer: SnifferConfig {
             enable: true,
             force_dns_mapping: true,
@@ -491,12 +516,17 @@ fn management_rules() -> Vec<String> {
         .collect()
 }
 
-fn global_domain_proxy_rules() -> Vec<String> {
-    vec![
+fn global_domain_proxy_rules(mode: &ModeSettings) -> Vec<String> {
+    let mut rules = vec![
+        format!("RULE-SET,{MANUAL_DIRECT_PROVIDER},DIRECT"),
         format!("RULE-SET,{MANUAL_PROXY_PROVIDER},proxy"),
-        format!("RULE-SET,{LEARNED_PROXY_PROVIDER},proxy"),
-        format!("RULE-SET,{LEARNED_PROXY_IP_PROVIDER},proxy"),
-    ]
+    ];
+    if mode.ru_direct {
+        rules.push("GEOSITE,category-ru,DIRECT".into());
+    }
+    rules.push(format!("RULE-SET,{LEARNED_PROXY_PROVIDER},proxy"));
+    rules.push(format!("RULE-SET,{LEARNED_PROXY_IP_PROVIDER},proxy"));
+    rules
 }
 
 fn vpn_app_rules(mode: &ModeSettings) -> Vec<String> {
@@ -1066,6 +1096,33 @@ mod tests {
         assert!(!config.sub_rules["vpn-apps"]
             .iter()
             .any(|r| r.contains("manual-proxy") || r.contains("learned-proxy")));
+        let manual_direct = config
+            .rules
+            .iter()
+            .position(|r| r == "RULE-SET,manual-direct,DIRECT")
+            .unwrap();
+        let manual_proxy = config
+            .rules
+            .iter()
+            .position(|r| r == "RULE-SET,manual-proxy,proxy")
+            .unwrap();
+        let ru_geosite = config
+            .rules
+            .iter()
+            .position(|r| r == "GEOSITE,category-ru,DIRECT")
+            .unwrap();
+        let learned_proxy = config
+            .rules
+            .iter()
+            .position(|r| r == "RULE-SET,learned-proxy,proxy")
+            .unwrap();
+        assert!(manual_direct < manual_proxy);
+        assert!(manual_proxy < ru_geosite);
+        assert!(ru_geosite < learned_proxy);
+        assert_eq!(config.listeners.len(), 1);
+        assert_eq!(config.listeners[0].name, "probe-proxy");
+        assert_eq!(config.listeners[0].port, 7891);
+        assert_eq!(config.listeners[0].proxy, "proxy");
     }
 
     #[test]

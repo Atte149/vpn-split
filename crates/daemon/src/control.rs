@@ -9,7 +9,7 @@ use tokio::sync::{watch, Notify};
 use tracing::{info, warn};
 
 use vpnsplit_core::apps::AppMatcher;
-use vpnsplit_core::learning::{LearningPolicy, SqliteStore};
+use vpnsplit_core::learning::{LearningPolicy, ServerEndpoint, SqliteStore};
 use vpnsplit_core::mihomo::{build_config, validate, write_all, MihomoApi, MihomoPaths};
 use vpnsplit_core::model::{AppRule, LearnedRule, Route, RuleSource, SubscriptionProfile};
 use vpnsplit_core::paths::DaemonPaths;
@@ -37,6 +37,7 @@ pub struct ControlState {
     pub geodata_refresh: Arc<Notify>,
     pub ipv6_guard: Arc<Mutex<Option<guard::Ipv6Guard>>>,
     pub routing_guard: Arc<Mutex<Option<routing::RoutingGuard>>>,
+    pub endpoints: Arc<Mutex<Vec<ServerEndpoint>>>,
     pub config_path: PathBuf,
     pub daemon_paths: DaemonPaths,
     pub started_at: i64,
@@ -1341,6 +1342,11 @@ fn reload_mihomo(state: &ControlState) -> anyhow::Result<bool> {
     }
 
     *state.last_error.lock().expect("last_error") = None;
+    state.policy.lock().expect("policy").config.mode = config.learning;
+    *state.endpoints.lock().expect("endpoints") = servers
+        .iter()
+        .map(|s| ServerEndpoint::new(&s.host, s.port))
+        .collect();
     let was_enabled = *state.supervisor_enabled.borrow();
     let _ = state.supervisor_enabled.send(true);
     if was_enabled {
