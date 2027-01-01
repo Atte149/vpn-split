@@ -224,6 +224,10 @@ async fn main() -> anyhow::Result<()> {
         for (key, ts) in store.recent_failures(now - 30 * 60)? {
             policy_state.seed_failure(&key, ts);
         }
+        let freeze_secs = policy_state.config.freeze_secs;
+        for (key, ts) in store.recent_freezes(now - freeze_secs)? {
+            policy_state.seed_freeze(&key, ts + freeze_secs, now);
+        }
     }
     let policy = Arc::new(Mutex::new(policy_state));
 

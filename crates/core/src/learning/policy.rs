@@ -38,8 +38,8 @@ impl Default for PolicyConfig {
             flap_threshold: 3,
             flap_window_secs: 24 * 60 * 60,
             probe_cooldown_secs: 60,
-            freeze_secs: 30 * 60,
-            max_probe_failures: 2,
+            freeze_secs: 2 * 60 * 60,
+            max_probe_failures: 1,
             server_unhealthy_secs: 30,
         }
     }
@@ -157,6 +157,23 @@ impl LearningPolicy {
         prune(&mut entry.failures, ts, window);
     }
 
+    /// Restore an active cooldown from persisted history on daemon startup.
+    pub fn seed_freeze(&mut self, key: &str, until: i64, now: i64) {
+        if until <= now {
+            return;
+        }
+        let entry = self.ensure(key, Route::Direct);
+        if entry.pinned || entry.manual {
+            return;
+        }
+        entry.frozen_until = Some(
+            entry
+                .frozen_until
+                .map(|prev| prev.max(until))
+                .unwrap_or(until),
+        );
+    }
+
     pub fn pin(&mut self, key: &str, route: Route) {
         let state = self.ensure(key, route);
         state.pinned = true;
@@ -270,12 +287,9 @@ impl LearningPolicy {
         }
     }
 
-    /// Suspect DPI/SNI block (stalled TLS ClientHello or instant RST).
-    /// Trigger an immediate paired probe respecting cooldown/pin/freeze guards.
+    /// Suspect DPI/SNI block (stalled TLS ClientHello or instant RST) on either
+    /// Direct or Proxy. Trigger an immediate paired probe respecting guards.
     pub fn on_dpi_suspect(&mut self, key: &str, current: Route, is_ru: bool, now: i64) -> Action {
-        if current != Route::Direct {
-            return Action::None;
-        }
         self.on_failure(key, current, is_ru, ErrorClass::Tls, now)
     }
 
@@ -312,6 +326,12 @@ impl LearningPolicy {
         state.switches.push_back(now);
         let window = config.flap_window_secs;
         prune(&mut state.switches, now, window);
+        // When falling back from Proxy to Direct, hold a 2-hour cooldown so the
+        // domain stays on Direct and does not bounce right back into the tunnel.
+        if from == Route::Proxy && to == Route::Direct {
+            state.frozen_until = Some(now + config.freeze_secs);
+            return Action::Persist { route: to };
+        }
         if state.switches.len() > config.flap_threshold {
             let until = now + config.freeze_secs;
             state.frozen_until = Some(until);
@@ -411,21 +431,56 @@ mod tests {
     }
 
     #[test]
-    fn probe_failure_does_not_switch() {
+    fn probe_failure_freezes_for_two_hours() {
         let mut policy = policy();
-        policy.on_failure("example.com", Route::Proxy, false, ErrorClass::Refused, 0);
-        policy.on_failure("example.com", Route::Proxy, false, ErrorClass::Refused, 10);
+        policy.on_failure("example.com", Route::Direct, false, ErrorClass::Refused, 0);
+        let action = policy.on_probe_result("example.com", Route::Direct, Route::Proxy, false, 10);
         assert_eq!(
-            policy.on_probe_result("example.com", Route::Proxy, Route::Direct, false, 20),
-            Action::None
+            action,
+            Action::Freeze {
+                until: 10 + 2 * 60 * 60
+            }
         );
-        assert_eq!(policy.state("example.com").unwrap().current, Route::Proxy);
-        assert_eq!(policy.switches_24h("example.com", 20), 0);
+        assert_eq!(policy.state("example.com").unwrap().current, Route::Direct);
+        assert!(policy.is_frozen("example.com", 11));
+        assert!(!policy.is_frozen("example.com", 10 + 2 * 60 * 60 + 1));
+    }
+
+    #[test]
+    fn proxy_to_direct_sets_two_hour_cooldown() {
+        let mut policy = policy();
+        assert_eq!(
+            policy.on_dpi_suspect("site.example", Route::Proxy, false, 100),
+            Action::Probe {
+                from: Route::Proxy,
+                to: Route::Direct
+            }
+        );
+        assert_eq!(
+            policy.on_probe_result("site.example", Route::Proxy, Route::Direct, true, 105),
+            Action::Persist {
+                route: Route::Direct
+            }
+        );
+        assert!(policy.is_frozen("site.example", 106));
+        assert!(!policy.is_frozen("site.example", 105 + 2 * 60 * 60 + 1));
+    }
+
+    #[test]
+    fn seed_freeze_restores_only_active_cooldowns() {
+        let mut policy = policy();
+        policy.seed_freeze("active.example", 500, 100);
+        policy.seed_freeze("expired.example", 50, 100);
+        assert!(policy.is_frozen("active.example", 200));
+        assert!(!policy.is_frozen("expired.example", 200));
     }
 
     #[test]
     fn two_failed_probes_freeze() {
-        let mut policy = policy();
+        let mut policy = LearningPolicy::new(PolicyConfig {
+            max_probe_failures: 2,
+            ..PolicyConfig::default()
+        });
         policy.on_failure("example.com", Route::Proxy, false, ErrorClass::Refused, 0);
         policy.on_probe_result("example.com", Route::Proxy, Route::Direct, false, 10);
         // cooldown is 60s in the default config
@@ -525,14 +580,13 @@ mod tests {
             probe_cooldown_secs: 0,
             ..PolicyConfig::default()
         });
-        let mut current = Route::Proxy;
+        let mut current = Route::Direct;
         let mut froze = false;
         for i in 0..5 {
-            let now = i * 10;
+            let now = i * (3 * 60 * 60);
             policy.on_failure("flap.example", current, false, ErrorClass::Refused, now);
-            policy.on_failure("flap.example", current, false, ErrorClass::Refused, now + 1);
             let action =
-                policy.on_probe_result("flap.example", current, current.opposite(), true, now + 2);
+                policy.on_probe_result("flap.example", current, current.opposite(), true, now + 1);
             match action {
                 Action::Persist { .. } => current = current.opposite(),
                 Action::Freeze { .. } => {

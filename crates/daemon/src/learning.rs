@@ -24,6 +24,7 @@ use vpnsplit_core::rules::{
 };
 
 const DPI_STALL_MS: i64 = 2500;
+const PROXY_DPI_STALL_MS: i64 = 3500;
 const DPI_RESET_MAX_AGE_MS: i64 = 15_000;
 const OFFLINE_BURST_DOMAINS: usize = 6;
 const OFFLINE_BURST_WINDOW_SECS: i64 = 10;
@@ -50,6 +51,7 @@ struct ProbeResult {
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct DpiEvent {
     key: String,
+    route: Route,
     dest_ip: Option<String>,
     port: u16,
     reason: &'static str,
@@ -153,6 +155,11 @@ impl DpiTracker {
                 entry.dest_ip = dest_ip;
             }
 
+            let stall_ms = if entry.is_direct {
+                DPI_STALL_MS
+            } else {
+                PROXY_DPI_STALL_MS
+            };
             if download > 0 && !entry.succeeded {
                 entry.succeeded = true;
                 let route = if entry.is_direct {
@@ -161,16 +168,20 @@ impl DpiTracker {
                     Route::Proxy
                 };
                 successes.push((entry.host.clone(), route));
-            } else if entry.is_direct
-                && (entry.port == 443 || entry.port == 80)
+            } else if (entry.port == 443 || entry.port == 80)
                 && entry.upload > 0
                 && entry.download == 0
                 && !entry.flagged
-                && now_ms.saturating_sub(entry.first_seen_ms) >= DPI_STALL_MS
+                && now_ms.saturating_sub(entry.first_seen_ms) >= stall_ms
             {
                 entry.flagged = true;
                 events.push(DpiEvent {
                     key: entry.host.clone(),
+                    route: if entry.is_direct {
+                        Route::Direct
+                    } else {
+                        Route::Proxy
+                    },
                     dest_ip: entry.dest_ip.clone(),
                     port: entry.port,
                     reason: "dpi_stall",
@@ -187,8 +198,7 @@ impl DpiTracker {
             .collect();
         for id in vanished {
             if let Some(conn) = self.conns.remove(&id) {
-                if conn.is_direct
-                    && (conn.port == 443 || conn.port == 80)
+                if (conn.port == 443 || conn.port == 80)
                     && conn.upload > 0
                     && conn.download == 0
                     && !conn.flagged
@@ -196,6 +206,11 @@ impl DpiTracker {
                 {
                     events.push(DpiEvent {
                         key: conn.host,
+                        route: if conn.is_direct {
+                            Route::Direct
+                        } else {
+                            Route::Proxy
+                        },
                         dest_ip: conn.dest_ip,
                         port: conn.port,
                         reason: "dpi_rst",
@@ -224,7 +239,7 @@ struct Worker {
     direct_burst: VecDeque<(i64, String)>,
     offline_until: i64,
     inflight: HashSet<String>,
-    frozen_logged: HashSet<String>,
+    frozen_logged: HashMap<String, i64>,
     probe_tx: mpsc::Sender<ProbeResult>,
     semaphore: Arc<Semaphore>,
 }
@@ -246,7 +261,7 @@ pub async fn run(
         direct_burst: VecDeque::new(),
         offline_until: 0,
         inflight: HashSet::new(),
-        frozen_logged: HashSet::new(),
+        frozen_logged: HashMap::new(),
         probe_tx,
         semaphore: Arc::new(Semaphore::new(4)),
     };
@@ -328,21 +343,21 @@ impl Worker {
         }
         self.dedupe.insert(signature, now);
 
-        if self.note_direct_failure_burst(&event.key, now) {
+        if event.route == Route::Direct && self.note_direct_failure_burst(&event.key, now) {
             return;
         }
 
         let is_ru = is_ru_key(&event.key);
         let action = self.ctx.policy.lock().expect("policy").on_dpi_suspect(
             &event.key,
-            Route::Direct,
+            event.route,
             is_ru,
             now,
         );
 
         self.record(
             &event.key,
-            Route::Direct,
+            event.route,
             "failure",
             Some(event.reason),
             event.dest_ip.as_deref(),
@@ -360,7 +375,7 @@ impl Worker {
                 event.reason.to_string(),
             );
         } else if let Action::Freeze { until } = action {
-            self.log_freeze(&event.key, Route::Direct, until, now);
+            self.log_freeze(&event.key, event.route, until, now);
         }
     }
 
@@ -575,7 +590,19 @@ impl Worker {
                             });
                         }
                         self.record(&result.key, route, "switch", None, None, None, now);
-                        info!(key = %result.key, ?route, "learned route switched");
+                        if route == Route::Direct {
+                            let cooldown_secs =
+                                self.ctx.policy.lock().expect("policy").config.freeze_secs;
+                            info!(
+                                key = %result.key,
+                                ?route,
+                                cooldown_secs,
+                                "learned route switched back to direct with cooldown"
+                            );
+                        } else {
+                            self.frozen_logged.remove(&result.key);
+                            info!(key = %result.key, ?route, "learned route switched");
+                        }
                     }
                     Ok(false) => {
                         info!(
@@ -624,10 +651,11 @@ impl Worker {
     }
 
     fn log_freeze(&mut self, key: &str, route: Route, until: i64, now: i64) {
-        if self.frozen_logged.insert(key.to_string()) {
-            warn!(%key, until, "destination is frozen");
+        if self.frozen_logged.get(key).copied() != Some(until) {
+            self.frozen_logged.insert(key.to_string(), until);
+            warn!(%key, until, "destination is on cooldown");
             self.record(key, route, "freeze", None, None, None, now);
-            self.set_last_error(format!("{key}: обучение заморожено до {until}"));
+            self.set_last_error(format!("{key}: пауза обучения до {until}"));
         }
     }
 
@@ -1208,5 +1236,55 @@ mod tests {
         let (ok, ev) = tracker.ingest(&snap3, 6000);
         assert_eq!(ok, vec![("ok.example".to_string(), Route::Direct)]);
         assert!(ev.is_empty());
+    }
+
+    #[test]
+    fn dpi_tracker_detects_stall_and_reset_on_proxy() {
+        let mut tracker = DpiTracker::default();
+        let snap1 = serde_json::json!({
+            "connections": [{
+                "id": "p1",
+                "metadata": {
+                    "network": "tcp",
+                    "host": "proxy-stall.example",
+                    "destinationIP": "9.9.9.9",
+                    "destinationPort": "443"
+                },
+                "chains": ["srv-01", "proxy"],
+                "upload": 512,
+                "download": 0
+            }]
+        });
+        let (_, ev) = tracker.ingest(&snap1, 1000);
+        assert!(ev.is_empty());
+        // Not yet past PROXY_DPI_STALL_MS (3500ms)
+        let (_, ev) = tracker.ingest(&snap1, 3800);
+        assert!(ev.is_empty());
+        let (_, ev) = tracker.ingest(&snap1, 4600);
+        assert_eq!(ev.len(), 1);
+        assert_eq!(ev[0].key, "proxy-stall.example");
+        assert_eq!(ev[0].route, Route::Proxy);
+        assert_eq!(ev[0].reason, "dpi_stall");
+
+        let snap2 = serde_json::json!({
+            "connections": [{
+                "id": "p2",
+                "metadata": {
+                    "network": "tcp",
+                    "host": "proxy-rst.example",
+                    "destinationIP": "8.8.4.4",
+                    "destinationPort": "443"
+                },
+                "chains": ["srv-01", "proxy"],
+                "upload": 300,
+                "download": 0
+            }]
+        });
+        tracker.ingest(&snap2, 5000);
+        let (_, ev) = tracker.ingest(&serde_json::json!({"connections": []}), 5400);
+        assert_eq!(ev.len(), 1);
+        assert_eq!(ev[0].key, "proxy-rst.example");
+        assert_eq!(ev[0].route, Route::Proxy);
+        assert_eq!(ev[0].reason, "dpi_rst");
     }
 }

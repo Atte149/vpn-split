@@ -295,6 +295,20 @@ impl SqliteStore {
             .map_err(StoreError::from)
     }
 
+    /// Recent cooldown triggers (`freeze` or fallback switch to `direct`).
+    pub fn recent_freezes(&self, since: i64) -> Result<Vec<(String, i64)>, StoreError> {
+        let conn = self.conn.lock().expect("store mutex");
+        let mut stmt = conn.prepare(
+            r#"SELECT key, ts FROM events
+               WHERE (outcome = 'freeze' OR (outcome = 'switch' AND route = 'direct'))
+                 AND ts >= ?1
+               ORDER BY ts"#,
+        )?;
+        let rows = stmt.query_map(params![since], |row| Ok((row.get(0)?, row.get(1)?)))?;
+        rows.collect::<rusqlite::Result<Vec<_>>>()
+            .map_err(StoreError::from)
+    }
+
     pub fn get_meta(&self, key: &str) -> Result<Option<String>, StoreError> {
         let conn = self.conn.lock().expect("store mutex");
         let value = conn
